@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 
 const props = defineProps({
   ticket: { type: Object, required: true },
@@ -12,7 +12,9 @@ const busy = ref(false)
 const loaded = ref(false)
 const error = ref('')
 const investigation = ref(null)
+const task = ref(null)
 let generation = 0
+let timer
 
 const statuses = {
   WAITING_FOR_INPUT: '等待补录',
@@ -21,22 +23,45 @@ const statuses = {
   MANUAL_REVIEW: '等待人工复核',
   STANDARD_FLOW: '已转标准处理',
 }
+const taskStatuses = {
+  QUEUED: '任务已排队',
+  RUNNING: '后台正在处理',
+  FAILED: '后台任务失败，可重新提交',
+  SUPERSEDED: '任务已被更新的工单版本替代',
+}
+const taskActive = computed(() => task.value && ['QUEUED', 'RUNNING'].includes(task.value.status))
+const currentTask = computed(() => task.value?.ticketRevision === props.ticket.revision)
 const hasNewVersion = computed(() => investigation.value && investigation.value.ticketRevision < props.ticket.revision)
-const canAdvance = computed(() => loaded.value && (investigation.value
-  ? hasNewVersion.value || investigation.value.status === 'IN_PROGRESS'
-  : props.ticket.routing.route === 'COMPLEX'))
+const canAdvance = computed(() => {
+  if (!loaded.value || (currentTask.value && taskActive.value)) return false
+  if (currentTask.value && task.value.status === 'FAILED') return true
+  if (investigation.value) return hasNewVersion.value || investigation.value.status === 'IN_PROGRESS'
+  return props.ticket.routing.route === 'COMPLEX'
+})
+const advanceLabel = computed(() => {
+  if (currentTask.value && task.value.status === 'FAILED') return '重试后台任务'
+  return investigation.value ? '继续原调查' : '启动调查'
+})
 
 watch(() => [props.ticket.id, props.ticket.revision], ([id], [previousId]) => {
+  clearTimeout(timer)
   generation++
   busy.value = false
   loaded.value = false
   error.value = ''
   investigation.value = null
+  task.value = null
   if (id !== previousId) opened.value = false
   if (opened.value) load()
 }, { flush: 'sync' })
 
+onUnmounted(() => {
+  generation++
+  clearTimeout(timer)
+})
+
 async function request(options) {
+  clearTimeout(timer)
   const active = generation
   busy.value = true
   error.value = ''
@@ -46,12 +71,16 @@ async function request(options) {
     if (!response.ok) throw new Error(body?.message || '调查服务暂不可用。')
     if (active === generation) {
       loaded.value = true
-      investigation.value = body
+      investigation.value = body?.investigationId ? body : null
+      task.value = body?.task ?? null
     }
   } catch (failure) {
     if (active === generation) error.value = failure.message || '调查服务暂不可用。'
   } finally {
-    if (active === generation) busy.value = false
+    if (active === generation) {
+      busy.value = false
+      if (opened.value && taskActive.value) timer = setTimeout(load, 2000)
+    }
   }
 }
 
@@ -61,6 +90,7 @@ function load() {
 
 function toggle() {
   opened.value = !opened.value
+  if (!opened.value) clearTimeout(timer)
   if (opened.value && !busy.value) load()
 }
 
@@ -84,6 +114,10 @@ function advance() {
     <div v-if="opened" id="investigation-content">
       <p v-if="busy" role="status">正在读取调查进度…</p>
       <p v-if="error" role="alert" class="error">{{ error }}</p>
+      <p v-if="task && taskStatuses[task.status]" aria-live="polite" class="task-progress">
+        {{ taskStatuses[task.status] }} · 工单第 {{ task.ticketRevision }} 版
+        <template v-if="task.status === 'QUEUED' && task.failureCount"> · 等待后台重试</template>
+      </p>
       <div v-if="investigation" class="investigation-state" aria-live="polite">
         <strong>{{ statuses[investigation.status] }}</strong>
         <p>调查编号 {{ investigation.investigationId }}</p>
@@ -97,9 +131,9 @@ function advance() {
           <p v-if="investigation.status === 'WAITING_FOR_INPUT'">在下方工单表单补录并保存后，再继续调查。</p>
         </template>
       </div>
-      <p v-else-if="loaded">{{ ticket.routing.route === 'STANDARD' ? '这张工单按标准流程处理。' : '尚未启动调查。' }}</p>
+      <p v-else-if="loaded && !task">{{ ticket.routing.route === 'STANDARD' ? '这张工单按标准流程处理。' : '尚未启动调查。' }}</p>
       <button v-if="canAdvance" type="button" :disabled="busy" @click="advance">
-        {{ investigation ? '继续原调查' : '启动调查' }}
+        {{ advanceLabel }}
       </button>
       <button type="button" :disabled="busy" @click="load">刷新进度</button>
     </div>

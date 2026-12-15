@@ -2,7 +2,7 @@
 
 当前版本提供 FR-01「工单与分流」以及 FR-02 的订单证据查询、保修证据校验、配件库存证据查询和设备资料检索与引用。这是根据售后需求独立开发的项目，架构参考 [AegisOps](https://github.com/emma-sue/AegisOps) 的业务服务与工作台分工。演示数据、MCP 配置和表结构见 [订单证据说明](docs/fr02-order-evidence.md)、[保修证据说明](docs/fr02-warranty-evidence.md)、[配件库存证据说明](docs/fr02-inventory-evidence.md) 和 [设备资料检索说明](docs/fr02-device-documents.md)。
 
-FR-03 已支持启动调查、等待工单补录，以及从 PostgreSQL 检查点继续同一调查。 [调查启动与恢复说明](docs/fr03-investigation-intake.md)
+FR-03 已支持启动调查、等待工单补录、从 PostgreSQL 检查点继续同一调查，以及使用 Redis Streams 异步投递和恢复任务。 [调查启动与恢复说明](docs/fr03-investigation-intake.md) [调查任务异步投递说明](docs/fr03-investigation-streams.md)
 
 ## 本地运行
 

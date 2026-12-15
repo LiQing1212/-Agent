@@ -2,13 +2,12 @@
 
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
-from hashlib import sha256
 from hmac import compare_digest
 import os
 from typing import Literal, TypedDict
 from uuid import UUID, uuid5
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
@@ -19,6 +18,7 @@ from psycopg.conninfo import make_conninfo
 from psycopg.rows import dict_row
 from pydantic import BaseModel, ConfigDict, Field
 
+from investigation.tasks import InvestigationTasks, lock_key
 
 INVESTIGATION_NAMESPACE = UUID("86328a4d-f42b-4455-a043-ea96f151557a")
 
@@ -149,10 +149,6 @@ class InvestigationService:
                 return self.public_state(config, snapshot, ticket_id)
 
 
-def lock_key(name: str) -> int:
-    return int.from_bytes(sha256(name.encode()).digest()[:8], signed=True)
-
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     token = os.environ["AFTERCARE_INVESTIGATION_TOKEN"]
@@ -160,8 +156,13 @@ async def lifespan(app: FastAPI):
         raise RuntimeError("Configure a private investigation token of at least 32 ASCII characters")
     service = InvestigationService(os.environ["AFTERCARE_INVESTIGATION_DSN"])
     service.setup()
+    tasks = None
+    if os.environ.get("AFTERCARE_INVESTIGATION_ASYNC_ENABLED", "").lower() == "true":
+        tasks = InvestigationTasks(service.dsn)
+        tasks.setup()
     app.state.token = "Bearer " + token
     app.state.investigations = service
+    app.state.tasks = tasks
     yield
 
 
@@ -178,15 +179,36 @@ def authorize(request: Request, authorization: str = Header(default=""), origin:
         raise HTTPException(403, detail="INTERNAL_REQUEST_REQUIRED")
     if not compare_digest(authorization.encode(), request.app.state.token.encode()):
         raise HTTPException(401, detail="INVALID_SERVICE_TOKEN")
-    return request.app.state.investigations
+
+
+def with_task(progress, task):
+    return {**(progress or {}), "task": task} if task is not None else progress
 
 
 @app.get("/internal/investigations/{org_id}/{ticket_id}")
-def read_investigation(org_id: UUID, ticket_id: UUID, service: InvestigationService = Depends(authorize)):
-    return service.read(org_id, ticket_id)
+def read_investigation(org_id: UUID, ticket_id: UUID, request: Request, _auth=Depends(authorize)):
+    tasks = request.app.state.tasks
+    # Read the receipt before the checkpoint: a committed success implies the checkpoint is readable.
+    task = tasks.latest(org_id, ticket_id) if tasks else None
+    return with_task(request.app.state.investigations.read(org_id, ticket_id), task)
 
 
 @app.post("/internal/investigations/{org_id}/{ticket_id}")
 def advance_investigation(org_id: UUID, ticket_id: UUID, ticket: TicketInput,
-                          service: InvestigationService = Depends(authorize)):
-    return service.advance(org_id, ticket_id, ticket)
+                          request: Request, response: Response, _auth=Depends(authorize)):
+    service = request.app.state.investigations
+    tasks = request.app.state.tasks
+    if tasks is None:
+        return service.advance(org_id, ticket_id, ticket)
+    progress = service.read(org_id, ticket_id)
+    previous_task = tasks.latest(org_id, ticket_id)
+    if progress is None and previous_task is None and ticket.route == "STANDARD":
+        raise HTTPException(409, detail="STANDARD_TICKET")
+    if (progress and progress["ticketRevision"] > ticket.revision
+            or previous_task and previous_task["ticketRevision"] > ticket.revision):
+        raise HTTPException(409, detail="STALE_INVESTIGATION_REVISION")
+    task = tasks.submit(org_id, ticket_id, ticket.model_dump())
+    if task["status"] == "SUCCEEDED":
+        progress = service.read(org_id, ticket_id)
+    response.status_code = 202
+    return with_task(progress, task)

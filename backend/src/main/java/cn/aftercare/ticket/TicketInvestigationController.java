@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -29,7 +30,8 @@ class TicketInvestigationController {
     private final URI baseUrl;
     private final UUID orgId;
     private final String token;
-    private final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
+    private final HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
+            .connectTimeout(Duration.ofSeconds(2)).build();
 
     TicketInvestigationController(TicketStore tickets, ObjectMapper mapper,
                                   @Value("${aftercare.postgres.org-id}") UUID orgId,
@@ -50,20 +52,20 @@ class TicketInvestigationController {
     }
 
     @GetMapping
-    JsonNode get(@PathVariable UUID ticketId) {
+    ResponseEntity<JsonNode> get(@PathVariable UUID ticketId) {
         tickets.get(ticketId);
         return call(ticketId, null);
     }
 
     @PostMapping
-    JsonNode advance(@PathVariable UUID ticketId, @RequestBody AdvanceInput input) {
+    ResponseEntity<JsonNode> advance(@PathVariable UUID ticketId, @RequestBody AdvanceInput input) {
         Ticket ticket = tickets.get(ticketId);
         if (ticket.revision() != input.revision()) throw TicketStorage.conflict(ticket.revision());
         var routing = ticket.routing();
         return call(ticketId, new SavedTicket(ticket.revision(), routing.route(), routing.queue(), routing.missingFields()));
     }
 
-    private JsonNode call(UUID ticketId, SavedTicket ticket) {
+    private ResponseEntity<JsonNode> call(UUID ticketId, SavedTicket ticket) {
         if (token.isEmpty()) throw new TicketApiErrors.InvestigationUnavailable();
         var endpoint = baseUrl.resolve("/internal/investigations/" + orgId + "/" + ticketId);
         var request = HttpRequest.newBuilder(endpoint).timeout(Duration.ofSeconds(8))
@@ -74,9 +76,11 @@ class TicketInvestigationController {
                         .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(ticket)));
             }
             var response = client.send(request.build(), HttpResponse.BodyHandlers.ofString());
-            if (response.statusCode() == 200) {
+            if (response.statusCode() == 200 || (response.statusCode() == 202 && ticket != null)) {
                 var body = mapper.readTree(response.body());
-                if (body != null && (body.isObject() || (ticket == null && body.isNull()))) return body;
+                if (body != null && (body.isObject() || (ticket == null && body.isNull()))) {
+                    return ResponseEntity.status(response.statusCode()).body(body);
+                }
             } else if (response.statusCode() == 409) {
                 throw switch (mapper.readTree(response.body()).path("detail").asText()) {
                     case "STANDARD_TICKET" -> new ResponseStatusException(HttpStatus.CONFLICT, "标准工单按标准流程处理。");
