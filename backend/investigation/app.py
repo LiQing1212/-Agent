@@ -1,7 +1,7 @@
 """Internal service for the first FR-03 investigation step."""
 
 from contextlib import asynccontextmanager, contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from hmac import compare_digest
 import os
 from typing import Literal, TypedDict
@@ -18,6 +18,7 @@ from psycopg.conninfo import make_conninfo
 from psycopg.rows import dict_row
 from pydantic import BaseModel, ConfigDict, Field
 
+from investigation.evidence_review import EvidenceStore
 from investigation.tasks import InvestigationTasks, lock_key
 
 INVESTIGATION_NAMESPACE = UUID("86328a4d-f42b-4455-a043-ea96f151557a")
@@ -29,6 +30,12 @@ class TicketInput(BaseModel):
     route: Literal["STANDARD", "COMPLEX"]
     queue: Literal["SAFETY_REVIEW", "WARRANTY_REVIEW", "DATA_REVIEW", "INVESTIGATION", "INTAKE", "STANDARD_CHECK"]
     missingFields: list[str] = Field(max_length=32)
+    faultType: Literal["BED_LEVELING", "FIRST_LAYER_ADHESION", "OTHER", "UNKNOWN"] = "UNKNOWN"
+    alarmCode: str = Field(default="", max_length=12)
+    reportedOn: date | None = None
+    partNumber: str | None = Field(default=None, pattern=r"^[A-Z0-9][A-Z0-9_-]{0,63}$")
+    warehouseCode: str | None = Field(default=None, pattern=r"^[A-Z0-9][A-Z0-9_-]{0,63}$")
+    collectEvidence: bool = False
 
 
 class InvestigationState(TypedDict, total=False):
@@ -77,8 +84,10 @@ def is_paused(snapshot) -> bool:
 
 
 class InvestigationService:
-    def __init__(self, dsn: str):
+    def __init__(self, dsn: str, *, evidence_enabled=False):
         self.dsn = make_conninfo(dsn, connect_timeout=3)
+        self.evidence = EvidenceStore(self.dsn) if evidence_enabled else None
+        self.reviewer = None
 
     def setup(self):
         # The checkpointer uses CREATE INDEX CONCURRENTLY, so the migration lock
@@ -88,6 +97,8 @@ class InvestigationService:
                                (lock_key("aftercare-investigation-checkpointer-migration"),))
             with self.open_saver() as saver:
                 saver.setup()
+        if self.evidence is not None:
+            self.evidence.setup()
 
     @contextmanager
     def open_saver(self):
@@ -119,7 +130,11 @@ class InvestigationService:
         config = self.config(org_id, ticket_id)
         with self.open_saver() as saver:
             snapshot = build_workflow(saver).get_state(config)
-            return self.public_state(config, snapshot, ticket_id)
+            progress = self.public_state(config, snapshot, ticket_id)
+        if self.evidence is not None:
+            evidence = self.evidence.latest(UUID(config["configurable"]["thread_id"]))
+            return {**(progress or {}), "evidenceEnabled": True, "evidenceReview": evidence}
+        return progress
 
     def advance(self, org_id: UUID, ticket_id: UUID, supplied: TicketInput):
         config = self.config(org_id, ticket_id)
@@ -142,11 +157,16 @@ class InvestigationService:
                     snapshot = graph.get_state(config)
                     saved = snapshot.values.get("ticket")
                 if saved is None or supplied.revision > saved["revision"]:
-                    payload = supplied.model_dump()
+                    payload = supplied.model_dump(mode="json")
                     step = Command(resume=payload) if is_paused(snapshot) else {"ticket": payload}
                     graph.invoke(step, config)
                     snapshot = graph.get_state(config)
-                return self.public_state(config, snapshot, ticket_id)
+                progress = self.public_state(config, snapshot, ticket_id)
+                if supplied.collectEvidence and progress["status"] == "READY_FOR_INVESTIGATION":
+                    if self.reviewer is None:
+                        raise RuntimeError("This task requires an evidence-enabled worker")
+                    self.reviewer.collect(progress, snapshot.values["ticket"], saver)
+                return progress
 
 
 @asynccontextmanager
@@ -154,10 +174,14 @@ async def lifespan(app: FastAPI):
     token = os.environ["AFTERCARE_INVESTIGATION_TOKEN"]
     if len(token) < 32 or not token.isascii() or any(char.isspace() for char in token):
         raise RuntimeError("Configure a private investigation token of at least 32 ASCII characters")
-    service = InvestigationService(os.environ["AFTERCARE_INVESTIGATION_DSN"])
+    async_enabled = os.environ.get("AFTERCARE_INVESTIGATION_ASYNC_ENABLED", "").lower() == "true"
+    evidence_enabled = os.environ.get("AFTERCARE_AGENT_ENABLED", "").lower() == "true"
+    if evidence_enabled and not async_enabled:
+        raise RuntimeError("Enable asynchronous investigations before enabling agent evidence")
+    service = InvestigationService(os.environ["AFTERCARE_INVESTIGATION_DSN"], evidence_enabled=evidence_enabled)
     service.setup()
     tasks = None
-    if os.environ.get("AFTERCARE_INVESTIGATION_ASYNC_ENABLED", "").lower() == "true":
+    if async_enabled:
         tasks = InvestigationTasks(service.dsn)
         tasks.setup()
     app.state.token = "Bearer " + token
@@ -202,12 +226,13 @@ def advance_investigation(org_id: UUID, ticket_id: UUID, ticket: TicketInput,
         return service.advance(org_id, ticket_id, ticket)
     progress = service.read(org_id, ticket_id)
     previous_task = tasks.latest(org_id, ticket_id)
-    if progress is None and previous_task is None and ticket.route == "STANDARD":
+    if not (progress and progress.get("investigationId")) and previous_task is None and ticket.route == "STANDARD":
         raise HTTPException(409, detail="STANDARD_TICKET")
-    if (progress and progress["ticketRevision"] > ticket.revision
+    if (progress and progress.get("ticketRevision", 0) > ticket.revision
             or previous_task and previous_task["ticketRevision"] > ticket.revision):
         raise HTTPException(409, detail="STALE_INVESTIGATION_REVISION")
-    task = tasks.submit(org_id, ticket_id, ticket.model_dump())
+    payload = ticket.model_copy(update={"collectEvidence": service.evidence is not None}).model_dump(mode="json")
+    task = tasks.submit(org_id, ticket_id, payload)
     if task["status"] == "SUCCEEDED":
         progress = service.read(org_id, ticket_id)
     response.status_code = 202

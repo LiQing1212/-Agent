@@ -4,3 +4,4 @@ langgraph==1.2.11
 langgraph-checkpoint-postgres==3.3.0
 psycopg[binary]>=3.2,<4
 redis==7.4.0
+httpx==0.29.0

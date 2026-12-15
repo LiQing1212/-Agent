@@ -11,6 +11,7 @@ from redis import Redis
 from redis.exceptions import RedisError, ResponseError
 
 from investigation.app import InvestigationService, TicketInput
+from investigation.evidence_review import EvidenceReview
 from investigation.tasks import InvestigationTasks, TERMINAL
 
 
@@ -102,7 +103,10 @@ class InvestigationWorker:
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    investigations = InvestigationService(os.environ["AFTERCARE_INVESTIGATION_DSN"])
+    enabled = os.environ.get("AFTERCARE_AGENT_ENABLED", "").lower() == "true"
+    investigations = InvestigationService(os.environ["AFTERCARE_INVESTIGATION_DSN"], evidence_enabled=enabled)
+    if enabled:
+        investigations.reviewer = EvidenceReview.from_env(investigations.evidence)
     investigations.setup()
     tasks = InvestigationTasks(investigations.dsn)
     tasks.setup()

@@ -19,7 +19,9 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.time.LocalDate;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 
 @RestController
@@ -62,7 +64,23 @@ class TicketInvestigationController {
         Ticket ticket = tickets.get(ticketId);
         if (ticket.revision() != input.revision()) throw TicketStorage.conflict(ticket.revision());
         var routing = ticket.routing();
-        return call(ticketId, new SavedTicket(ticket.revision(), routing.route(), routing.queue(), routing.missingFields()));
+        String part = code(input.partNumber(), "partNumber");
+        String warehouse = code(input.warehouseCode(), "warehouseCode");
+        if ((part == null) != (warehouse == null)) {
+            throw new TicketApiErrors.InvalidField("warehouseCode", "请同时填写配件编号和仓库编号。");
+        }
+        String alarm = ticket.details().alarmCode();
+        return call(ticketId, new SavedTicket(ticket.revision(), routing.route(), routing.queue(), routing.missingFields(),
+                ticket.details().faultType(), alarm.matches("#?[0-9]{4,8}") ? alarm : "", input.reportedOn(), part, warehouse));
+    }
+
+    private static String code(String input, String field) {
+        if (input == null || input.isBlank()) return null;
+        String normalized = input.strip().toUpperCase(Locale.ROOT);
+        if (!normalized.matches("[A-Z0-9][A-Z0-9_-]{0,63}")) {
+            throw new TicketApiErrors.InvalidField(field, "请输入有效的配件或仓库编号。");
+        }
+        return normalized;
     }
 
     private ResponseEntity<JsonNode> call(UUID ticketId, SavedTicket ticket) {
@@ -97,6 +115,8 @@ class TicketInvestigationController {
         throw new TicketApiErrors.InvestigationUnavailable();
     }
 
-    record AdvanceInput(long revision) {}
-    record SavedTicket(long revision, Ticket.Route route, Ticket.Queue queue, List<String> missingFields) {}
+    record AdvanceInput(long revision, LocalDate reportedOn, String partNumber, String warehouseCode) {}
+    record SavedTicket(long revision, Ticket.Route route, Ticket.Queue queue, List<String> missingFields,
+                       Ticket.FaultType faultType, String alarmCode, LocalDate reportedOn,
+                       String partNumber, String warehouseCode) {}
 }
