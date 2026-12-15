@@ -11,12 +11,20 @@ interface TicketStorage {
 
     Ticket find(UUID id);
 
-    void append(TicketRevision snapshot, long expectedRevision);
+    List<Ticket> page(TicketQuery query);
+
+    Ticket replay(TicketSubmission submission);
+
+    Ticket append(TicketRevision snapshot, long expectedRevision, TicketSubmission submission);
 
     List<TicketRevision> revisions(UUID id, Long before, int limit);
 
     static ResponseStatusException conflict() {
-        return new ResponseStatusException(HttpStatus.CONFLICT, "工单已更新，请读取最新版本后再编辑。");
+        return conflict(null);
+    }
+
+    static ResponseStatusException conflict(Long currentRevision) {
+        return new TicketApiErrors.TicketConflict("REVISION_CONFLICT", "工单已更新，请读取最新版本后再编辑。", currentRevision);
     }
 
     static ResponseStatusException unavailable(Exception cause) {

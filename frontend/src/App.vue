@@ -79,10 +79,10 @@ const draft = () => ({
 })
 const tickets = ref([])
 const queueFilter = ref('')
-const visibleTickets = computed(() => tickets.value.filter(ticket => {
-  if (queueFilter.value === 'PENDING') return ticket.routing.intakeStatus === 'NEEDS_INFORMATION'
-  return !queueFilter.value || ticket.routing.queue === queueFilter.value
-}))
+const listCursor = ref(null)
+const listBusy = ref(false)
+const listError = ref('')
+let listRequest = 0
 const selected = ref(null)
 const form = ref(draft())
 const busy = ref(false)
@@ -94,7 +94,7 @@ const versionConflict = ref(false)
 const latestTicket = ref(null)
 const choices = ref({})
 const uncertainSave = ref(false)
-const verifiedList = ref(false)
+let pendingSubmission
 const history = ref(newHistory())
 
 function newHistory() {
@@ -220,8 +220,11 @@ async function request(path = '', options = {}) {
       409: '有人更新了工单。你填写的内容已保留。',
       503: '服务暂时无法保存工单，请重试。',
     }
-    const error = new Error(messages[response.status] ?? '工单服务请求失败。')
+    const body = await response.json().catch(() => null)
+    const error = new Error(body?.message ?? messages[response.status] ?? '工单服务请求失败。')
     error.status = response.status
+    error.code = body?.code
+    error.fieldErrors = body?.fieldErrors
     throw error
   }
   return response.json()
@@ -238,7 +241,7 @@ function select(ticket) {
   latestTicket.value = null
   choices.value = {}
   uncertainSave.value = false
-  verifiedList.value = false
+  pendingSubmission = null
   history.value = newHistory()
 }
 
@@ -248,22 +251,32 @@ function openTicket(ticket) {
   select(ticket)
 }
 
-function updateList(ticket) {
-  tickets.value = [ticket, ...tickets.value.filter(item => item.id !== ticket.id)]
-}
-
-async function refresh() {
-  busy.value = true
-  error.value = ''
+async function refresh(append = false) {
+  const requestId = ++listRequest
+  listBusy.value = true
+  listError.value = ''
+  const params = new URLSearchParams({ limit: '20' })
+  if (queueFilter.value === 'PENDING') params.set('intakeStatus', 'NEEDS_INFORMATION')
+  else if (queueFilter.value) params.set('queue', queueFilter.value)
+  if (append && listCursor.value) params.set('cursor', listCursor.value)
   try {
-    tickets.value = await request()
-    if (uncertainSave.value) verifiedList.value = true
+    const page = await request('?' + params)
+    if (requestId !== listRequest) return
+    tickets.value = append
+      ? [...tickets.value, ...page.items.filter(row => !tickets.value.some(item => item.id === row.id))]
+      : page.items
+    listCursor.value = page.nextCursor
   } catch (failure) {
-    error.value = failure.status ? failure.message : '无法刷新工单列表，请检查连接后重试。'
+    if (requestId === listRequest) listError.value = failure.status ? failure.message : '无法刷新工单列表，请重试。'
   } finally {
-    busy.value = false
+    if (requestId === listRequest) listBusy.value = false
   }
 }
+watch(queueFilter, () => {
+  tickets.value = []
+  listCursor.value = null
+  refresh()
+})
 
 async function readLatest() {
   if (!selected.value || busy.value) return
@@ -272,7 +285,6 @@ async function readLatest() {
   try {
     latestTicket.value = await request('/' + selected.value.id)
     choices.value = {}
-    updateList(latestTicket.value)
   } catch {
     error.value = '暂时无法读取最新版本，你填写的内容已保留。'
   } finally {
@@ -299,37 +311,56 @@ function validate() {
   return Object.keys(fieldErrors.value)[0]
 }
 
-async function save() {
-  if (busy.value || versionConflict.value || uncertainSave.value) return
+async function save(retry = false) {
+  if (busy.value || versionConflict.value || (uncertainSave.value && !retry)) return
   error.value = ''
   notice.value = ''
-  const invalidField = validate()
-  if (invalidField) {
-    await focusField(invalidField)
-    return
+  if (!retry) {
+    const invalidField = validate()
+    if (invalidField) {
+      await focusField(invalidField)
+      return
+    }
+    const ticket = selected.value
+    pendingSubmission = {
+      key: crypto.randomUUID(),
+      path: ticket ? '/' + ticket.id : '',
+      method: ticket ? 'PUT' : 'POST',
+      body: JSON.stringify(ticket ? { revision: ticket.revision, details: form.value } : form.value),
+    }
   }
   busy.value = true
-  const ticket = selected.value
+  let invalidField
   try {
-    const saved = await request(ticket ? '/' + ticket.id : '', {
-      method: ticket ? 'PUT' : 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(ticket ? { revision: ticket.revision, details: form.value } : form.value),
+    const saved = await request(pendingSubmission.path, {
+      method: pendingSubmission.method,
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingSubmission.key },
+      body: pendingSubmission.body,
     })
-    updateList(saved)
     const wasHistoryOpen = history.value.open
     select(saved)
     notice.value = '已保存并完成分流。'
+    refresh()
     if (wasHistoryOpen) loadHistory()
   } catch (failure) {
-    if (ticket && failure.status === 409) versionConflict.value = true
-    uncertainSave.value = !failure.status || [502, 504].includes(failure.status)
+    if (selected.value && failure.status === 409 && failure.code === 'REVISION_CONFLICT') versionConflict.value = true
+    if (failure.fieldErrors) {
+      fieldErrors.value = failure.fieldErrors
+      invalidField = Object.keys(failure.fieldErrors)[0]
+    }
+    uncertainSave.value = !failure.status || failure.status >= 500
     error.value = uncertainSave.value
-      ? '暂时无法确认是否保存成功。输入已保留，请先核对工单列表。'
+      ? '暂时无法确认是否保存成功。可重试同一次保存，系统会识别已经处理过的提交。'
       : failure.message
   } finally {
     busy.value = false
+    if (invalidField) await focusField(invalidField)
   }
+}
+
+const verificationLabels = {
+  FOUND: '已匹配', NOT_FOUND: '查无记录', AMBIGUOUS: '匹配多条',
+  UNAVAILABLE: '系统暂不可用', NOT_CHECKED: '未核验',
 }
 
 onMounted(refresh)
@@ -348,7 +379,7 @@ onMounted(refresh)
       <aside aria-labelledby="list-title">
         <div class="section-heading">
           <h2 id="list-title">工单列表</h2>
-          <button class="secondary" type="button" :disabled="busy" @click="refresh">刷新</button>
+          <button class="secondary" type="button" :disabled="busy || listBusy" @click="refresh()">刷新</button>
         </div>
         <label>队列筛选
           <select v-model="queueFilter">
@@ -357,9 +388,11 @@ onMounted(refresh)
             <option v-for="(label, key) in queues" :key="key" :value="key">{{ label }}</option>
           </select>
         </label>
-        <p v-if="!visibleTickets.length">暂无匹配工单</p>
-        <ul v-else>
-          <li v-for="ticket in visibleTickets" :key="ticket.id">
+        <p v-if="listError" role="alert" class="error">{{ listError }}</p>
+        <p v-if="listBusy" role="status">正在读取工单…</p>
+        <p v-if="!tickets.length && !listBusy && !listError">暂无匹配工单</p>
+        <ul v-if="tickets.length">
+          <li v-for="ticket in tickets" :key="ticket.id">
             <button type="button" class="ticket" :disabled="busy" :aria-pressed="selected?.id === ticket.id"
                     @click="openTicket(ticket)">
               <strong>{{ ticket.details.deviceModel || '未填写设备型号' }}</strong>
@@ -368,6 +401,7 @@ onMounted(refresh)
             </button>
           </li>
         </ul>
+        <button v-if="listCursor" type="button" class="secondary" :disabled="listBusy" @click="refresh(true)">加载更多工单</button>
       </aside>
       <section aria-labelledby="form-title">
         <h2 id="form-title">{{ selected ? '工单详情' : '新建工单' }}</h2>
@@ -376,6 +410,12 @@ onMounted(refresh)
           <p v-if="selected.routing.queue">处理队列 · {{ queues[selected.routing.queue] }}</p>
           <p>{{ selected.routing.reason }}</p>
           <p v-if="selected.routing.nextAction">下一步 · {{ nextActions[selected.routing.nextAction] }}</p>
+          <div v-if="selected.verification" class="verification">
+            <p>订单核验 · {{ verificationLabels[selected.verification.order] }}</p>
+            <p>设备序列号核验 · {{ verificationLabels[selected.verification.serial] }}</p>
+            <p v-if="selected.verification.identifiersConflict" class="error">订单与设备序列号的归属不一致。</p>
+            <p v-if="selected.verification.checkedAt" class="hint">{{ selected.verification.source === 'DEMO_DIRECTORY' ? '演示目录' : '核验来源' }} · {{ new Date(selected.verification.checkedAt).toLocaleString() }}</p>
+          </div>
           <div v-if="selected.routing.missingFields.length" class="missing">
             <strong>上次保存时的待补信息</strong>
             <ul class="field-links">
@@ -417,6 +457,9 @@ onMounted(refresh)
                   <p v-if="entry.source === 'LEGACY_IMPORT'" class="hint">保留旧版已有的判定。时间沿用原记录；更早的版本没有历史数据。</p>
                   <p>{{ entry.ticket.routing.reason }}</p>
                   <p>规则 {{ entry.ticket.routing.ruleId }} · 版本 {{ entry.ticket.routing.ruleVersion }}</p>
+                  <p v-if="entry.ticket.verification?.checkedAt">
+                    当时核验 · 订单{{ verificationLabels[entry.ticket.verification.order] }} · 序列号{{ verificationLabels[entry.ticket.verification.serial] }}
+                  </p>
                   <p v-if="entry.ticket.routing.missingFields.length">
                     待补信息 · {{ entry.ticket.routing.missingFields.map(field => missingLabels[field] ?? field).join('、') }}
                   </p>
@@ -457,8 +500,8 @@ onMounted(refresh)
             <button type="button" class="primary" :disabled="busy || !canMerge" @click="applyMerge">确认合并，继续编辑</button>
           </template>
         </div>
-        <form novalidate @submit.prevent="save">
-          <fieldset :disabled="busy || Boolean(latestTicket)">
+        <form novalidate @submit.prevent="save()">
+          <fieldset :disabled="busy || uncertainSave || Boolean(latestTicket)">
             <legend>设备与故障信息</legend>
             <label>故障类型
               <select id="ticket-faultType" v-model="form.faultType">
@@ -495,7 +538,7 @@ onMounted(refresh)
               <small v-if="fieldErrors[key]" :id="'error-' + key" class="error">{{ fieldErrors[key] }}</small>
             </label>
           </fieldset>
-          <fieldset class="flags" :disabled="busy || Boolean(latestTicket)">
+          <fieldset class="flags" :disabled="busy || uncertainSave || Boolean(latestTicket)">
             <legend>需要进一步调查的情况</legend>
             <label class="safety-status">安全风险
               <select id="ticket-reportedSafety" v-model="form.reportedSafety" :disabled="selected?.details.reportedSafety === 'RISK_REPORTED'">
@@ -520,9 +563,7 @@ onMounted(refresh)
           <p v-if="error" role="alert" class="error">{{ error }}</p>
           <p v-if="notice" role="status">{{ notice }}</p>
           <div v-if="uncertainSave" class="choices">
-            <button type="button" class="secondary" :disabled="busy" @click="refresh">刷新工单列表核对</button>
-            <button type="button" class="secondary" :disabled="busy || !verifiedList"
-                    @click="uncertainSave = false; error = ''">已核对，继续编辑</button>
+            <button type="button" class="secondary" :disabled="busy" @click="save(true)">重试同一次保存</button>
           </div>
         </form>
       </section>

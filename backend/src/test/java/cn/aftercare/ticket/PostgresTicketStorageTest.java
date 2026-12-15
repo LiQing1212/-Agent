@@ -31,7 +31,7 @@ class PostgresTicketStorageTest {
     void onlyOneEditorWinsAndBothSavedVersionsSurviveReopening() throws Exception {
         var store = store(org, "");
         var peer = store(org, "");
-        UUID id = store.create(details("原始报修")).id();
+        UUID id = store.create(details("原始报修"), null).id();
         List<Callable<Integer>> editors = List.of(
                 () -> edit(store, id, "甲方补录"), () -> edit(peer, id, "乙方补录"));
         try (var pool = Executors.newFixedThreadPool(2)) {
@@ -51,7 +51,7 @@ class PostgresTicketStorageTest {
     @Test
     void failureWritingSnapshotRollsBackCurrentVersion() throws Exception {
         var store = store(org, "");
-        Ticket ticket = store.create(details("原始输入"));
+        Ticket ticket = store.create(details("原始输入"), null);
         // Force the history INSERT to fail after the current row UPDATE in the same transaction.
         try (var connection = DriverManager.getConnection(URL, USER, PASSWORD);
              var statement = connection.prepareStatement("""
@@ -63,7 +63,7 @@ class PostgresTicketStorageTest {
             statement.setObject(2, ticket.id());
             assertThat(statement.executeUpdate()).isEqualTo(1);
         }
-        assertThatThrownBy(() -> store.replace(ticket.id(), 1, details("应回滚的修改")))
+        assertThatThrownBy(() -> store.replace(ticket.id(), 1, details("应回滚的修改"), null))
                 .isInstanceOfSatisfying(ResponseStatusException.class,
                         failure -> assertThat(failure.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE));
         assertThat(store.get(ticket.id()).revision()).isEqualTo(1);
@@ -85,16 +85,34 @@ class PostgresTicketStorageTest {
         assertThat(imported.get(id).revision()).isEqualTo(4);
         assertThat(imported.history(id, null, 30).items().getFirst().source())
                 .isEqualTo(TicketRevision.Source.LEGACY_IMPORT);
-        imported.replace(id, 4, details("新版本"));
+        imported.replace(id, 4, details("新版本"), null);
         var reopened = store(org, source.toString());
         assertThat(reopened.get(id).revision()).isEqualTo(5);
         assertThat(reopened.history(id, null, 30).items().getLast().ticket().routing().ruleVersion()).isEqualTo("demo-1");
         assertThat(Files.readString(source)).isEqualTo(file);
     }
 
+    @Test
+    void concurrentSameKeyCreatesOneTicketAndCursorReadsNextRow() throws Exception {
+        var first = store(org, "");
+        var second = store(org, "");
+        Ticket.Details data = details("相同请求");
+        var key = TicketSubmission.from(mapper, "CREATE", "duplicate-request", 0, data);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var jobs = pool.invokeAll(List.<Callable<Ticket>>of(() -> first.create(data, key), () -> second.create(data, key)));
+            assertThat(jobs.get(0).get().id()).isEqualTo(jobs.get(1).get().id());
+        }
+        assertThat(first.list()).hasSize(1);
+        first.create(details("另一次请求"), null);
+        var page = first.page(null, null, Ticket.Queue.INTAKE, null, 1);
+        assertThat(page.items()).hasSize(1);
+        assertThat(first.page(null, null, Ticket.Queue.INTAKE, page.nextCursor(), 1).items().getFirst().id())
+                .isNotEqualTo(page.items().getFirst().id());
+    }
+
     private TicketStore store(UUID orgId, String importFile) throws Exception {
         return new TicketStore(new PostgresTicketStorage(mapper, URL, USER, PASSWORD, orgId, true, importFile),
-                new TicketRouting(false));
+                new TicketRouting(false), new TicketDirectory(false), orgId);
     }
 
     private Ticket.Details details(String symptom) {
@@ -103,7 +121,7 @@ class PostgresTicketStorageTest {
 
     private int edit(TicketStore store, UUID id, String symptom) {
         try {
-            store.replace(id, 1, details(symptom));
+            store.replace(id, 1, details(symptom), null);
             return 200;
         } catch (ResponseStatusException failure) {
             return failure.getStatusCode().value();

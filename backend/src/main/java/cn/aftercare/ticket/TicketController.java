@@ -1,5 +1,6 @@
 package cn.aftercare.ticket;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.List;
 import java.util.UUID;
 
@@ -11,14 +12,25 @@ import org.springframework.web.server.ResponseStatusException;
 @RequestMapping("/api/tickets")
 class TicketController {
     private final TicketStore store;
+    private final ObjectMapper mapper;
 
-    TicketController(TicketStore store) {
+    TicketController(TicketStore store, ObjectMapper mapper) {
         this.store = store;
+        this.mapper = mapper;
+    }
+
+    @GetMapping(params = {"!route", "!intakeStatus", "!queue", "!cursor", "!limit"})
+    List<Ticket> list() {
+        return store.list();
     }
 
     @GetMapping
-    List<Ticket> list() {
-        return store.list();
+    TicketQuery.Page page(@RequestParam(required = false) Ticket.Route route,
+                          @RequestParam(required = false) Ticket.IntakeStatus intakeStatus,
+                          @RequestParam(required = false) Ticket.Queue queue,
+                          @RequestParam(required = false) String cursor,
+                          @RequestParam(defaultValue = "30") int limit) {
+        return store.page(route, intakeStatus, queue, cursor, limit);
     }
 
     @GetMapping("/{id}")
@@ -34,37 +46,40 @@ class TicketController {
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
-    Ticket create(@RequestBody Ticket.Details details) {
-        return store.create(normalize(details));
+    Ticket create(@RequestBody Ticket.Details details, @RequestHeader(value = "Idempotency-Key", required = false) String key) {
+        var normalized = normalize(details);
+        return store.create(normalized, TicketSubmission.from(mapper, "CREATE", key, 0, normalized));
     }
 
     @PutMapping("/{id}")
-    Ticket replace(@PathVariable UUID id, @RequestBody Edit edit) {
+    Ticket replace(@PathVariable UUID id, @RequestBody Edit edit,
+                   @RequestHeader(value = "Idempotency-Key", required = false) String key) {
         if (edit.revision() < 1 || edit.details() == null) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "工单版本或内容缺失。");
         }
-        return store.replace(id, edit.revision(), normalize(edit.details()));
+        var normalized = normalize(edit.details());
+        return store.replace(id, edit.revision(), normalized, TicketSubmission.from(mapper, "EDIT:" + id, key, edit.revision(), normalized));
     }
 
     private static Ticket.Details normalize(Ticket.Details details) {
         return new Ticket.Details(
-                field(details.orderNumber(), 100, "订单号"),
-                field(details.serialNumber(), 100, "设备序列号"),
-                field(details.deviceModel(), 100, "设备型号"),
-                field(details.symptom(), 4000, "故障描述"),
-                field(details.alarmCode(), 100, "报警码"),
-                field(details.priorChecks(), 4000, "已尝试操作"),
+                field(details.orderNumber(), 100, "orderNumber"),
+                field(details.serialNumber(), 100, "serialNumber"),
+                field(details.deviceModel(), 100, "deviceModel"),
+                field(details.symptom(), 4000, "symptom"),
+                field(details.alarmCode(), 100, "alarmCode"),
+                field(details.priorChecks(), 4000, "priorChecks"),
                 details.faultType() == null ? Ticket.FaultType.UNKNOWN : details.faultType(),
                 details.multipleCauses(), details.conflictingEvidence(), details.warrantyDispute(),
-                details.printStage(), details.plateType(), field(details.material(), 100, "耗材"),
-                details.alarmState(), details.reportedSafety(), field(details.invoiceNumber(), 100, "原始发票号"),
+                details.printStage(), details.plateType(), field(details.material(), 100, "material"),
+                details.alarmState(), details.reportedSafety(), field(details.invoiceNumber(), 100, "invoiceNumber"),
                 details.standardCheckRepeated());
     }
 
-    private static String field(String value, int maxLength, String label) {
+    private static String field(String value, int maxLength, String key) {
         String normalized = value == null ? "" : value.strip();
         if (normalized.length() > maxLength) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, label + "太长。");
+            throw new TicketApiErrors.InvalidField(key, "最多填写 " + maxLength + " 个字符。");
         }
         return normalized;
     }

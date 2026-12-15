@@ -10,7 +10,7 @@ import org.springframework.stereotype.Component;
 
 @Component
 final class TicketRouting {
-    private static final String VERSION = "review-0.1";
+    private static final String VERSION = "review-0.2";
     private static final Reference LOADCELL_GUIDE = new Reference("MANUFACTURER_GUIDE", "PRUSA_LOADCELL_TIMEOUT",
             null, "https://help.prusa3d.com/article/loadcell-timeout-31528-core-one-35528-core-one-l-26528-mk4s-36528-core-one-indx-13528-mk4-27528-mk3-9s-21528-mk3-9_405757");
     private static final Reference DEMO_SOP = new Reference("DEMO_SOP", "DEMO-SOP-PRUSA-FIRST-LAYER-PLA", "1",
@@ -22,7 +22,7 @@ final class TicketRouting {
         this.demoSopEnabled = demoSopEnabled;
     }
 
-    Routing classify(Details details) {
+    Routing classify(Details details, TicketVerification verification) {
         String model = prusaModel(details.deviceModel());
         String rawCode = details.alarmCode();
         String code = rawCode.startsWith("#") ? rawCode.substring(1).strip() : rawCode;
@@ -38,16 +38,16 @@ final class TicketRouting {
 
         if (details.reportedSafety() == ReportedSafety.RISK_REPORTED) hits.add(Rule.R10_SAFETY);
         if (details.warrantyDispute()) hits.add(Rule.R20_WARRANTY);
-        if (details.conflictingEvidence() || codeConflictsWithModel
+        if (details.conflictingEvidence() || verification.identifiersConflict() || codeConflictsWithModel
                 || (!rawCode.isEmpty() && details.alarmState() == AlarmState.NONE_CONFIRMED)) hits.add(Rule.R30_CONFLICT);
         if (details.multipleCauses() || details.standardCheckRepeated()) hits.add(Rule.R40_MULTIFACTOR);
         if (codeMatchesModel) hits.add(Rule.R50_LOADCELL);
         if (!missing.isEmpty()) hits.add(Rule.R60_MISSING);
         if ((!rawCode.isEmpty() && !codeMatchesModel && !codeConflictsWithModel)
                 || (rawCode.isEmpty() && details.alarmState() == AlarmState.UNKNOWN)) hits.add(Rule.R70_ALARM_OTHER);
-        if (hits.isEmpty()) {
-            hits.add(eligibleForDemoSop(details, model) ? Rule.R80_FIRST_LAYER : Rule.R90_REVIEW);
-        }
+        boolean meetsDemoConditions = hits.isEmpty() && eligibleForDemoSop(details, model);
+        boolean needsVerification = meetsDemoConditions && !verification.permitsStandard(details);
+        if (hits.isEmpty()) hits.add(meetsDemoConditions && !needsVerification ? Rule.R80_FIRST_LAYER : Rule.R90_REVIEW);
 
         Rule primary = hits.getFirst();
         List<Reference> references = switch (primary) {
@@ -57,7 +57,8 @@ final class TicketRouting {
         };
         IntakeStatus intakeStatus = missing.isEmpty() ? IntakeStatus.READY : IntakeStatus.NEEDS_INFORMATION;
         Route route = primary == Rule.R80_FIRST_LAYER ? Route.STANDARD : Route.COMPLEX;
-        return new Routing(route, intakeStatus, VERSION, primary.name(), primary.reason, List.copyOf(missing),
+        String reason = needsVerification ? "订单或设备标识尚未核验通过，请人工核查。" : primary.reason;
+        return new Routing(route, intakeStatus, VERSION, primary.name(), reason, List.copyOf(missing),
                 primary.queue, hits.stream().map(Rule::name).toList(), primary.nextAction, references);
     }
 

@@ -36,6 +36,7 @@ class TicketControllerTest {
     static void properties(DynamicPropertyRegistry registry) {
         registry.add("aftercare.ticket-file", () -> directory.resolve("tickets.json").toString());
         registry.add("aftercare.routing.demo-sop-enabled", () -> "true");
+        registry.add("aftercare.verification.demo-enabled", () -> "true");
     }
 
     @Test
@@ -49,7 +50,7 @@ class TicketControllerTest {
                         .content(mapper.writeValueAsString(Map.of("revision", 1, "details", complete()))))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.revision").value(2))
                 .andExpect(jsonPath("$.routing.ruleId").value("R80_FIRST_LAYER"))
-                .andExpect(jsonPath("$.routing.ruleVersion").value("review-0.1"))
+                .andExpect(jsonPath("$.routing.ruleVersion").value("review-0.2"))
                 .andExpect(jsonPath("$.routing.queue").value("STANDARD_CHECK"))
                 .andExpect(jsonPath("$.routing.references[0].type").value("DEMO_SOP"))
                 .andExpect(jsonPath("$.routing.intakeStatus").value("READY"))
@@ -118,7 +119,8 @@ class TicketControllerTest {
     @Test
     void standardCheckRequiresEnabledSopAndKnownApplicableConditions() throws Exception {
         var eligible = mapper.convertValue(complete(), Ticket.Details.class);
-        assertThat(new TicketRouting(false).classify(eligible).ruleId()).isEqualTo("R90_REVIEW");
+        assertThat(new TicketRouting(false).classify(eligible, new TicketDirectory(true).check(eligible)).ruleId())
+                .isEqualTo("R90_REVIEW");
         var details = new java.util.HashMap<>(complete());
         details.put("material", "PETG");
         assertThat(create(details).at("/routing/ruleId").asText()).isEqualTo("R90_REVIEW");
@@ -154,7 +156,7 @@ class TicketControllerTest {
     void savedTicketIsReadableAfterStoreReopensAndAppearsInList() throws Exception {
         JsonNode ticket = create(complete());
         UUID id = UUID.fromString(ticket.get("id").asText());
-        var reopened = new TicketStore(new FileTicketStorage(mapper, directory.resolve("tickets.json").toString()), routing);
+        var reopened = reopen(directory.resolve("tickets.json"));
         assertThat(reopened.get(id).routing().route()).isEqualTo(Ticket.Route.STANDARD);
         assertThat(reopened.history(id, null, 30).items().getFirst().source()).isEqualTo(TicketRevision.Source.CREATED);
         mvc.perform(get("/api/tickets")).andExpect(jsonPath("$[*].id").value(
@@ -171,7 +173,7 @@ class TicketControllerTest {
                   "routing":{"route":"STANDARD","intakeStatus":"READY","ruleVersion":"demo-1",
                     "ruleId":"BED_LEVELING_CHECK","reason":"原演示规则","missingFields":[]}}}
                 """.formatted(id));
-        var reopened = new TicketStore(new FileTicketStorage(mapper, legacy.toString()), routing);
+        var reopened = reopen(legacy);
         assertThat(reopened.get(id).revision()).isEqualTo(2);
         assertThat(reopened.get(id).routing().ruleVersion()).isEqualTo("demo-1");
         assertThat(reopened.get(id).routing().queue()).isEqualTo(Ticket.Queue.STANDARD_CHECK);
@@ -179,8 +181,8 @@ class TicketControllerTest {
         var imported = reopened.history(id, null, 30).items();
         assertThat(imported).hasSize(1);
         assertThat(imported.getFirst().source()).isEqualTo(TicketRevision.Source.LEGACY_IMPORT);
-        reopened.replace(id, 2, mapper.convertValue(complete(), Ticket.Details.class));
-        var afterRestart = new TicketStore(new FileTicketStorage(mapper, legacy.toString()), routing);
+        reopened.replace(id, 2, mapper.convertValue(complete(), Ticket.Details.class), null);
+        var afterRestart = reopen(legacy);
         assertThat(afterRestart.history(id, null, 30).items().stream().map(entry -> entry.ticket().revision()))
                 .containsExactly(3L, 2L);
         assertThat(afterRestart.history(id, null, 30).items().getLast().ticket().routing().ruleVersion())
@@ -213,15 +215,86 @@ class TicketControllerTest {
     @Test
     void failedFileSaveDoesNotAdvanceCurrentVersionOrHistory() throws Exception {
         var file = directory.resolve("write-failure.json");
-        var isolated = new TicketStore(new FileTicketStorage(mapper, file.toString()), routing);
+        var isolated = reopen(file);
         var details = mapper.convertValue(complete(), Ticket.Details.class);
-        Ticket first = isolated.create(details);
+        Ticket first = isolated.create(details, null);
         java.nio.file.Files.move(file, directory.resolve("saved-for-test.json"));
         java.nio.file.Files.createDirectory(file);
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> isolated.replace(first.id(), 1, details))
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> isolated.replace(first.id(), 1, details, null))
                 .isInstanceOf(org.springframework.web.server.ResponseStatusException.class);
         assertThat(isolated.get(first.id()).revision()).isEqualTo(1);
         assertThat(isolated.history(first.id(), null, 30).items()).hasSize(1);
+    }
+
+    @Test
+    void businessVerificationDistinguishesLookupOutcomesAndKeepsSnapshot() throws Exception {
+        var details = new java.util.HashMap<>(complete());
+        Map<String, String> cases = Map.of("DEMO-ORD-001", "FOUND", "DEMO-ORD-404", "NOT_FOUND",
+                "DEMO-ORD-MULTIPLE", "AMBIGUOUS", "DEMO-ORD-TIMEOUT", "UNAVAILABLE");
+        for (var example : cases.entrySet()) {
+            details.put("orderNumber", example.getKey());
+            JsonNode saved = create(details);
+            assertThat(saved.at("/verification/order").asText()).isEqualTo(example.getValue());
+            assertThat(saved.at("/verification/checkedAt").isTextual()).isTrue();
+            assertThat(saved.at("/routing/ruleId").asText())
+                    .isEqualTo(example.getValue().equals("FOUND") ? "R80_FIRST_LAYER" : "R90_REVIEW");
+            mvc.perform(get("/api/tickets/" + saved.get("id").asText() + "/revisions"))
+                    .andExpect(jsonPath("$.items[0].ticket.verification.order").value(example.getValue()));
+        }
+        details.put("orderNumber", "DEMO-ORD-002");
+        JsonNode mismatch = create(details);
+        assertThat(mismatch.at("/verification/identifiersConflict").asBoolean()).isTrue();
+        assertThat(mismatch.at("/routing/queue").asText()).isEqualTo("DATA_REVIEW");
+        var input = mapper.convertValue(complete(), Ticket.Details.class);
+        assertThat(routing.classify(input, new TicketDirectory(false).check(input)).ruleId()).isEqualTo("R90_REVIEW");
+    }
+
+    @Test
+    void idempotentCreateAndEditReplayOriginalResponseAndRejectChangedPayload() throws Exception {
+        String key = UUID.randomUUID().toString();
+        String body = mapper.writeValueAsString(complete());
+        String firstResponse = mvc.perform(post("/api/tickets").header("Idempotency-Key", key)
+                        .contentType("application/json").content(body))
+                .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString();
+        String id = mapper.readTree(firstResponse).get("id").asText();
+        mvc.perform(post("/api/tickets").header("Idempotency-Key", key)
+                        .contentType("application/json").content(body))
+                .andExpect(status().isCreated()).andExpect(content().json(firstResponse));
+        mvc.perform(post("/api/tickets").header("Idempotency-Key", key)
+                        .contentType("application/json").content("{\"symptom\":\"different\"}"))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("IDEMPOTENCY_CONFLICT"));
+        String editBody = mapper.writeValueAsString(Map.of("revision", 1, "details", complete()));
+        for (int i = 0; i < 2; i++) {
+            mvc.perform(put("/api/tickets/" + id).header("Idempotency-Key", "edit-" + key)
+                            .contentType("application/json").content(editBody))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.revision").value(2));
+        }
+        mvc.perform(put("/api/tickets/" + id).contentType("application/json").content(editBody))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("REVISION_CONFLICT"))
+                .andExpect(jsonPath("$.currentRevision").value(2));
+        mvc.perform(get("/api/tickets/" + id + "/revisions"))
+                .andExpect(jsonPath("$.items.length()").value(2));
+        var reopened = reopen(directory.resolve("tickets.json"));
+        var input = mapper.convertValue(complete(), Ticket.Details.class);
+        assertThat(reopened.create(input, TicketSubmission.from(mapper, "CREATE", key, 0, input)).revision()).isEqualTo(1);
+    }
+
+    @Test
+    void listCursorCarriesFiltersAndRejectsDifferentQueue() throws Exception {
+        create(Map.of("warrantyDispute", true, "symptom", "first"));
+        create(Map.of("warrantyDispute", true, "symptom", "second"));
+        String first = mvc.perform(get("/api/tickets").param("limit", "1").param("queue", "WARRANTY_REVIEW"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].details.symptom").value("second"))
+                .andReturn().getResponse().getContentAsString();
+        String cursor = mapper.readTree(first).get("nextCursor").asText();
+        mvc.perform(get("/api/tickets").param("limit", "1").param("queue", "WARRANTY_REVIEW").param("cursor", cursor))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].details.symptom").value("first"));
+        mvc.perform(get("/api/tickets").param("limit", "1").param("queue", "INTAKE").param("cursor", cursor))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("INVALID_FIELDS"));
+    }
+
+    private TicketStore reopen(Path path) throws Exception {
+        return new TicketStore(new FileTicketStorage(mapper, path.toString()), routing, new TicketDirectory(true), new UUID(0, 1));
     }
 
     @Test

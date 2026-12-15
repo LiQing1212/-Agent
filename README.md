@@ -21,15 +21,25 @@ npm run dev
 
 ## 分流规则与队列
 
-分流使用评审规则 `review-0.1`。安全风险优先进入紧急人工队列，保修争议进入核保队列。资料冲突、多因素故障、机型对应的传感器报警、缺项和未知报警按规则决定去向。工单队列与待补状态可以同时显示，补录后按同一工单重新判定。已登记的安全风险在普通补录时保留。
+分流使用评审规则 `review-0.2`。安全风险优先进入紧急人工队列，保修争议进入核保队列。资料冲突、多因素故障、机型对应的传感器报警、缺项和未知报警按规则决定去向。工单队列与待补状态可以同时显示，补录后按同一工单重新判定。已登记的安全风险在普通补录时保留。
 
-演示规程默认关闭。要体验标准路线，在后端启动时显式开启：
+演示规程和演示核验默认关闭。要体验标准路线，在后端启动时显式开启：
 
 ```sh
-mvn spring-boot:run "-Dspring-boot.run.arguments=--aftercare.routing.demo-sop-enabled=true"
+mvn spring-boot:run "-Dspring-boot.run.arguments=--aftercare.routing.demo-sop-enabled=true --aftercare.verification.demo-enabled=true"
 ```
 
-登记 Prusa MK4 或 MK4S、首层附着差、纹理钢板、PLA，填齐基础资料并确认无报警、无安全信号，即可走演示标准检查。正式规程需由售后确认。旧 `demo-1` 工单保留已保存的分流结果，下一次补录时按评审规则重新判定。
+登记 Prusa MK4 或 MK4S、首层附着差、纹理钢板和 PLA，确认无报警、无安全信号，填写可核验的演示订单号 `DEMO-ORD-001` 或序列号 `DEMO-41`，即可走演示标准检查。正式规程需由售后确认。旧工单保留已保存的分流结果，下一次补录时按当前规则重新判定。
+
+## 列表接口、核验与重复提交
+
+工作台使用 `GET /api/tickets?limit=20` 分页，返回 `items` 和 `nextCursor`。可按 `route`、`intakeStatus`、`queue` 筛选，改变条件后从第一页开始。无查询参数的请求延续原来的数组格式。
+
+演示订单 `DEMO-ORD-001` 对应序列号 `DEMO-41`，`DEMO-ORD-002` 对应 `DEMO-42`。`DEMO-ORD-MULTIPLE` 和 `DEMO-ORD-TIMEOUT` 分别模拟匹配多条与服务不可用。序列号用 `DEMO-SERIAL-MULTIPLE` 和 `DEMO-SERIAL-TIMEOUT` 模拟同类情况。其他未收录的演示标识返回查无记录。核验结果与工单及分流历史一起保存。应核验的标识未通过时，工单仍可登记，不能进入标准检查。
+
+网页保存请求携带 `Idempotency-Key`。结果不明时会重发同一标识和同一份表单，已成功的提交返回首次结果。同一操作和提交标识对应不同内容时返回 `409 IDEMPOTENCY_CONFLICT`；旧版本提交返回 `409 REVISION_CONFLICT`。文件存储把提交记录与工单一起写入；PostgreSQL 将提交记录、当前工单和历史写入同一事务。升级 PostgreSQL 安装时，重新应用本仓库的建表 SQL，以增加提交记录表和分页索引。
+
+演示核验不访问外部订单或设备系统。未接入真实数据源时显示「未核验」。附件接口、企业身份和提交记录清理策略另行交付。
 
 ## 分流历史与存储
 

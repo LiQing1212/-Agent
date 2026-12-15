@@ -85,6 +85,33 @@ class PostgresTicketStorage implements TicketStorage {
     }
 
     @Override
+    public List<Ticket> page(TicketQuery query) {
+        var sql = new StringBuilder("""
+                SELECT jsonb_set(snapshot, '{updatedAt}', to_jsonb(updated_at))
+                FROM aftercare_ticket WHERE org_id = ?
+                """);
+        List<Object> values = new ArrayList<>();
+        filter(sql, values, "route", query.route());
+        filter(sql, values, "intakeStatus", query.intakeStatus());
+        filter(sql, values, "queue", query.queue());
+        if (query.before() != null) {
+            sql.append(" AND (updated_at, ticket_id) < (?, ?)");
+            values.add(query.before().updatedAt().atOffset(ZoneOffset.UTC));
+            values.add(query.before().id());
+        }
+        sql.append(" ORDER BY updated_at DESC, ticket_id DESC LIMIT ?");
+        values.add(query.limit());
+        return query(sql.toString(), Ticket.class, values.toArray());
+    }
+
+    private static void filter(StringBuilder sql, List<Object> values, String field, Enum<?> value) {
+        if (value != null) {
+            sql.append(" AND snapshot->'routing'->>'").append(field).append("' = ?");
+            values.add(value.name());
+        }
+    }
+
+    @Override
     public Ticket find(UUID id) {
         var results = query("SELECT snapshot FROM aftercare_ticket WHERE org_id = ? AND ticket_id = ?", Ticket.class, id);
         return results.isEmpty() ? null : results.getFirst();
@@ -115,16 +142,69 @@ class PostgresTicketStorage implements TicketStorage {
     }
 
     @Override
-    public void append(TicketRevision snapshot, long expectedRevision) {
+    public Ticket replay(TicketSubmission submission) {
+        if (submission == null) return null;
+        try (var connection = connect()) {
+            return replay(connection, submission);
+        } catch (SQLException | IOException ex) {
+            throw TicketStorage.unavailable(ex);
+        }
+    }
+
+    private Ticket replay(Connection connection, TicketSubmission submission) throws SQLException, IOException {
+        try (var statement = connection.prepareStatement("""
+                SELECT fingerprint, snapshot FROM aftercare_ticket_submission
+                WHERE org_id = ? AND operation = ? AND submission_key = ?
+                """)) {
+            bindSubmission(statement, submission);
+            try (var row = statement.executeQuery()) {
+                if (!row.next()) return null;
+                return new TicketSubmission.Saved(row.getString(1), mapper.readValue(row.getString(2), Ticket.class))
+                        .replay(submission);
+            }
+        }
+    }
+
+    private int reserveSubmission(Connection connection, TicketSubmission submission, Ticket ticket)
+            throws SQLException, IOException {
+        try (var statement = connection.prepareStatement("""
+                INSERT INTO aftercare_ticket_submission (org_id, operation, submission_key, fingerprint, snapshot)
+                VALUES (?, ?, ?, ?, ?::jsonb) ON CONFLICT (org_id, operation, submission_key) DO NOTHING
+                """)) {
+            bindSubmission(statement, submission);
+            statement.setString(4, submission.fingerprint());
+            statement.setString(5, mapper.writeValueAsString(ticket));
+            return statement.executeUpdate();
+        }
+    }
+
+    private void bindSubmission(PreparedStatement statement, TicketSubmission submission) throws SQLException {
+        statement.setObject(1, orgId);
+        statement.setString(2, submission.scope());
+        statement.setString(3, submission.key());
+    }
+
+    @Override
+    public Ticket append(TicketRevision snapshot, long expectedRevision, TicketSubmission submission) {
         try (var connection = connect()) {
             connection.setAutoCommit(false);
             try {
                 Ticket ticket = snapshot.ticket();
+                if (submission != null && reserveSubmission(connection, submission, ticket) == 0) {
+                    Ticket previous = replay(connection, submission);
+                    if (previous == null) throw new SQLException("Committed submission record could not be read");
+                    connection.commit();
+                    return previous;
+                }
                 int written = expectedRevision == 0 ? insertCurrent(connection, ticket, false)
                         : updateCurrent(connection, ticket, expectedRevision);
-                if (written != 1) throw TicketStorage.conflict();
+                if (written != 1) {
+                    Ticket current = find(ticket.id());
+                    throw TicketStorage.conflict(current == null ? null : current.revision());
+                }
                 insertRevision(connection, snapshot);
                 connection.commit();
+                return ticket;
             } catch (SQLException | IOException | RuntimeException ex) {
                 rollback(connection, ex);
                 throw ex;

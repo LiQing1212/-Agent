@@ -4,7 +4,11 @@ import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 
-public record Ticket(UUID id, long revision, Details details, Routing routing, Instant updatedAt) {
+public record Ticket(UUID id, long revision, Details details, Routing routing, Instant updatedAt,
+                     TicketVerification verification) {
+    public Ticket {
+        verification = verification == null ? TicketVerification.NOT_CHECKED : verification;
+    }
     public record Details(String orderNumber, String serialNumber, String deviceModel, String symptom,
                           String alarmCode, String priorChecks, FaultType faultType,
                           boolean multipleCauses, boolean conflictingEvidence, boolean warrantyDispute,
