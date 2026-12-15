@@ -31,6 +31,12 @@ interface TicketStorage {
 
     WarrantyCheck findWarrantyEvidence(UUID ticketId, UUID evidenceId);
 
+    void saveInventoryQuery(InventoryQuery query);
+
+    List<InventoryQuery> inventoryQueries(UUID ticketId, int limit);
+
+    InventoryQuery findInventoryEvidence(UUID ticketId, UUID evidenceId);
+
     static ResponseStatusException conflict() {
         return conflict(null);
     }

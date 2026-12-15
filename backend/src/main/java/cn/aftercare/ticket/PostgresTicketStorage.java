@@ -80,6 +80,9 @@ class PostgresTicketStorage implements TicketStorage {
                 for (WarrantyCheck check : source.warrantyEvidence().getOrDefault(ticketId, List.of())) {
                     insertWarrantyCheck(connection, check);
                 }
+                for (InventoryQuery query : source.inventoryEvidence().getOrDefault(ticketId, List.of())) {
+                    insertInventoryQuery(connection, query);
+                }
             }
         }
     }
@@ -389,5 +392,51 @@ class PostgresTicketStorage implements TicketStorage {
         return query("""
                 SELECT snapshot FROM aftercare_warranty_check WHERE org_id = ? AND ticket_id = ? AND evidence_id = ?
                 """, WarrantyCheck.class, ticketId, evidenceId).stream().findFirst().orElse(null);
+    }
+
+    @Override
+    public void saveInventoryQuery(InventoryQuery query) {
+        try (var connection = connect()) {
+            insertInventoryQuery(connection, query);
+        } catch (SQLException | IOException ex) {
+            throw TicketStorage.unavailable(ex);
+        }
+    }
+
+    private void insertInventoryQuery(Connection connection, InventoryQuery query) throws SQLException, IOException {
+        try (var statement = connection.prepareStatement("""
+                INSERT INTO aftercare_inventory_query
+                    (org_id, query_id, evidence_id, ticket_id, ticket_revision,
+                     part_number, warehouse_code, source_system, queried_at, status, snapshot)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb)
+                """)) {
+            statement.setObject(1, orgId);
+            statement.setObject(2, query.queryId());
+            statement.setObject(3, query.evidenceId());
+            statement.setObject(4, query.ticketId());
+            statement.setLong(5, query.ticketRevision());
+            statement.setString(6, query.partNumber());
+            statement.setString(7, query.warehouseCode());
+            statement.setString(8, query.sourceSystem());
+            statement.setObject(9, query.queriedAt().atOffset(ZoneOffset.UTC));
+            statement.setString(10, query.status().name());
+            statement.setString(11, mapper.writeValueAsString(query));
+            statement.executeUpdate();
+        }
+    }
+
+    @Override
+    public List<InventoryQuery> inventoryQueries(UUID ticketId, int limit) {
+        return query("""
+                SELECT snapshot FROM aftercare_inventory_query WHERE org_id = ? AND ticket_id = ?
+                ORDER BY queried_at DESC, query_id DESC LIMIT ?
+                """, InventoryQuery.class, ticketId, limit);
+    }
+
+    @Override
+    public InventoryQuery findInventoryEvidence(UUID ticketId, UUID evidenceId) {
+        return query("""
+                SELECT snapshot FROM aftercare_inventory_query WHERE org_id = ? AND ticket_id = ? AND evidence_id = ?
+                """, InventoryQuery.class, ticketId, evidenceId).stream().findFirst().orElse(null);
     }
 }

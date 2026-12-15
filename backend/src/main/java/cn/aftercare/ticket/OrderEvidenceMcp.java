@@ -41,7 +41,8 @@ class OrderEvidenceMcp {
 
     @Bean(destroyMethod = "close")
     McpStatelessSyncServer orderMcpServer(HttpServletStatelessServerTransport transport, OrderEvidenceService service,
-                                         WarrantyEvidenceService warranty, ObjectMapper mapper,
+                                         WarrantyEvidenceService warranty, InventoryEvidenceService inventory,
+                                         ObjectMapper mapper,
                                          @Value("${aftercare.evidence.mcp.ticket-id}") UUID scopedTicket) {
         if (scopedTicket == null) throw new IllegalArgumentException("Configure the ticket UUID granted to the MCP tool.");
         var schema = new McpSchema.JsonSchema("object", Map.of(
@@ -58,6 +59,14 @@ class OrderEvidenceMcp {
                 List.of("ticketId", "revision", "reportedOn"), false, null, null);
         var warrantyTool = McpSchema.Tool.builder().name("check_warranty").inputSchema(warrantySchema)
                 .description("Evaluate the demo warranty using confirmed order evidence in the authorized ticket.").build();
+        var inventorySchema = new McpSchema.JsonSchema("object", Map.of(
+                "ticketId", Map.of("type", "string", "format", "uuid"),
+                "revision", Map.of("type", "integer", "minimum", 1),
+                "partNumber", Map.of("type", "string", "minLength", 1, "maxLength", 64),
+                "warehouseCode", Map.of("type", "string")),
+                List.of("ticketId", "revision", "partNumber", "warehouseCode"), false, null, null);
+        var inventoryTool = McpSchema.Tool.builder().name("read_part_inventory").inputSchema(inventorySchema)
+                .description("Read demo stock for a part and authorized warehouse using the saved ticket model.").build();
         return McpServer.sync(transport).serverInfo("aftercare-order-evidence", "0.1.0")
                 .toolCall(tool, (context, request) -> call(request, scopedTicket, mapper, service::lookup))
                 .toolCall(warrantyTool, (context, request) -> call(request, scopedTicket, mapper, (id, revision) -> {
@@ -65,6 +74,14 @@ class OrderEvidenceMcp {
                     String ref = (String) arguments.get("orderEvidenceId");
                     return warranty.check(id, revision, ref == null ? null : UUID.fromString(ref),
                             LocalDate.parse((String) arguments.get("reportedOn")));
+                }))
+                .toolCall(inventoryTool, (context, request) -> call(request, scopedTicket, mapper, (id, revision) -> {
+                    var arguments = request.arguments();
+                    if (!(arguments.get("partNumber") instanceof String part)
+                            || !(arguments.get("warehouseCode") instanceof String warehouse)) {
+                        throw new IllegalArgumentException("Missing part number or warehouse code.");
+                    }
+                    return inventory.lookup(id, revision, part, warehouse);
                 })).build();
     }
 

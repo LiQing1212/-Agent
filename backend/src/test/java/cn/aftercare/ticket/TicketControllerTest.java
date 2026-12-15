@@ -425,6 +425,40 @@ class TicketControllerTest {
         mvc.perform(get("/api/tickets/" + ticket + "/warranty-checks")).andExpect(jsonPath("$.length()").value(0));
     }
 
+    @Test
+    void inventoryDistinguishesZeroFromMissingAndTimeoutAndRetainsEvidence() throws Exception {
+        String ticket = create(complete()).get("id").asText();
+        String part = "DEMO-PRUSA-LOADCELL";
+        mvc.perform(inventoryLookup(ticket, 1, part, "DEMO-SH-01"))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.stock.available").value(9));
+        String zero = mvc.perform(inventoryLookup(ticket, 1, part, "DEMO-SZ-01"))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.status").value("FOUND"))
+                .andExpect(jsonPath("$.stock.available").value(0))
+                .andReturn().getResponse().getContentAsString();
+        String proof = mapper.readTree(zero).get("evidenceId").asText();
+        mvc.perform(inventoryLookup(ticket, 1, "DEMO-UNKNOWN", "DEMO-SH-01"))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.status").value("NOT_FOUND"))
+                .andExpect(jsonPath("$.stock").doesNotExist()).andExpect(jsonPath("$.evidenceId").doesNotExist());
+        mvc.perform(inventoryLookup(ticket, 1, part, "DEMO-HZ-01"))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.status").value("FAILED"))
+                .andExpect(jsonPath("$.retryable").value(true)).andExpect(jsonPath("$.evidenceId").doesNotExist());
+        mvc.perform(inventoryLookup(ticket, 1, part, "OTHER-WH")).andExpect(status().isForbidden());
+        mvc.perform(inventoryLookup(ticket, 2, part, "DEMO-SH-01")).andExpect(status().isConflict());
+        mvc.perform(get("/api/tickets/" + ticket + "/inventory-queries")).andExpect(jsonPath("$.length()").value(4));
+        mvc.perform(get("/api/tickets/" + ticket + "/inventory-evidence/" + proof))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.stock.available").value(0));
+        String other = create(Map.of("deviceModel", "X1-Carbon")).get("id").asText();
+        mvc.perform(inventoryLookup(other, 1, part, "DEMO-SH-01"))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.status").value("NOT_FOUND"));
+        mvc.perform(get("/api/tickets/" + other + "/inventory-evidence/" + proof)).andExpect(status().isNotFound());
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder inventoryLookup(
+            String id, long revision, String part, String warehouse) throws Exception {
+        return post("/api/tickets/" + id + "/inventory-queries").contentType("application/json")
+                .content(mapper.writeValueAsString(Map.of("revision", revision, "partNumber", part, "warehouseCode", warehouse)));
+    }
+
     private String warrantyBody(long revision, String orderEvidence, String date) throws Exception {
         return mapper.writeValueAsString(Map.of("revision", revision, "orderEvidenceId", orderEvidence, "reportedOn", date));
     }

@@ -83,3 +83,25 @@ CREATE TABLE IF NOT EXISTS aftercare_warranty_check (
 
 CREATE INDEX IF NOT EXISTS aftercare_warranty_check_recent_idx
     ON aftercare_warranty_check (org_id, ticket_id, checked_at DESC, check_id DESC);
+
+CREATE TABLE IF NOT EXISTS aftercare_inventory_query (
+    org_id uuid NOT NULL,
+    query_id uuid NOT NULL,
+    evidence_id uuid,
+    ticket_id uuid NOT NULL,
+    ticket_revision bigint NOT NULL,
+    part_number text NOT NULL,
+    warehouse_code text NOT NULL,
+    source_system text NOT NULL,
+    queried_at timestamptz NOT NULL,
+    status text NOT NULL CHECK (status IN ('FOUND', 'NOT_FOUND', 'FAILED')),
+    snapshot jsonb NOT NULL,
+    PRIMARY KEY (org_id, query_id),
+    UNIQUE (org_id, evidence_id),
+    CHECK ((status = 'FOUND') = (evidence_id IS NOT NULL)),
+    FOREIGN KEY (org_id, ticket_id, ticket_revision)
+        REFERENCES aftercare_ticket_revision (org_id, ticket_id, revision)
+);
+
+CREATE INDEX IF NOT EXISTS aftercare_inventory_query_recent_idx
+    ON aftercare_inventory_query (org_id, ticket_id, queried_at DESC, query_id DESC);

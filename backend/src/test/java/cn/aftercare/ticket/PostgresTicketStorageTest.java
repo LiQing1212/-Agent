@@ -151,6 +151,23 @@ class PostgresTicketStorageTest {
         assertThat(foreign.findWarrantyEvidence(ticket.id(), result.evidenceId())).isNull();
     }
 
+    @Test
+    void inventorySnapshotsAndFailedAttemptsPersistWithinOrganization() throws Exception {
+        var storage = new PostgresTicketStorage(mapper, URL, USER, PASSWORD, org, true, "");
+        var tickets = new TicketStore(storage, new TicketRouting(false), new TicketDirectory(false), org);
+        var ticket = tickets.create(mapper.convertValue(Map.of("deviceModel", "Prusa MK4S"), Ticket.Details.class), null);
+        var service = new InventoryEvidenceService(tickets, storage, true);
+        var zero = service.lookup(ticket.id(), 1, "DEMO-PRUSA-LOADCELL", "DEMO-SZ-01");
+        var failure = service.lookup(ticket.id(), 1, "DEMO-PRUSA-LOADCELL", "DEMO-HZ-01");
+        assertThat(zero.stock().available()).isZero();
+        assertThat(failure.evidenceId()).isNull();
+        var reopened = new PostgresTicketStorage(mapper, URL, USER, PASSWORD, org, true, "");
+        assertThat(reopened.findInventoryEvidence(ticket.id(), zero.evidenceId())).isEqualTo(zero);
+        assertThat(reopened.inventoryQueries(ticket.id(), 30)).containsExactlyInAnyOrder(zero, failure);
+        var foreign = new PostgresTicketStorage(mapper, URL, USER, PASSWORD, UUID.randomUUID(), true, "");
+        assertThat(foreign.findInventoryEvidence(ticket.id(), zero.evidenceId())).isNull();
+    }
+
     private Ticket.Details details(String symptom) {
         return mapper.convertValue(Map.of("symptom", symptom), Ticket.Details.class);
     }

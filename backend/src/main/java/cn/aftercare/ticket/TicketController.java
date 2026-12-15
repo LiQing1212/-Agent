@@ -16,13 +16,15 @@ class TicketController {
     private final ObjectMapper mapper;
     private final OrderEvidenceService orderEvidence;
     private final WarrantyEvidenceService warrantyEvidence;
+    private final InventoryEvidenceService inventoryEvidence;
 
     TicketController(TicketStore store, ObjectMapper mapper, OrderEvidenceService orderEvidence,
-                     WarrantyEvidenceService warrantyEvidence) {
+                     WarrantyEvidenceService warrantyEvidence, InventoryEvidenceService inventoryEvidence) {
         this.store = store;
         this.mapper = mapper;
         this.orderEvidence = orderEvidence;
         this.warrantyEvidence = warrantyEvidence;
+        this.inventoryEvidence = inventoryEvidence;
     }
 
     @GetMapping(params = {"!route", "!intakeStatus", "!queue", "!cursor", "!limit"})
@@ -85,6 +87,24 @@ class TicketController {
     }
 
     record WarrantyInput(long revision, UUID orderEvidenceId, LocalDate reportedOn) {}
+
+    @PostMapping("/{id}/inventory-queries")
+    @ResponseStatus(HttpStatus.CREATED)
+    InventoryQuery lookupInventory(@PathVariable UUID id, @RequestBody InventoryInput input) {
+        return inventoryEvidence.lookup(id, input.revision(), input.partNumber(), input.warehouseCode());
+    }
+
+    @GetMapping("/{id}/inventory-queries")
+    List<InventoryQuery> inventoryQueries(@PathVariable UUID id) {
+        return inventoryEvidence.list(id);
+    }
+
+    @GetMapping("/{id}/inventory-evidence/{evidenceId}")
+    InventoryQuery inventoryEvidence(@PathVariable UUID id, @PathVariable UUID evidenceId) {
+        return inventoryEvidence.get(id, evidenceId);
+    }
+
+    record InventoryInput(long revision, String partNumber, String warehouseCode) {}
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
