@@ -1,0 +1,112 @@
+package cn.aftercare.ticket;
+
+import com.fasterxml.jackson.databind.json.JsonMapper;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.DriverManager;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.Executors;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+@EnabledIfEnvironmentVariable(named = "AFTERCARE_TEST_PG_URL", matches = ".+")
+class PostgresTicketStorageTest {
+    private static final String URL = System.getenv("AFTERCARE_TEST_PG_URL");
+    private static final String USER = System.getenv().getOrDefault("AFTERCARE_TEST_PG_USER", "postgres");
+    private static final String PASSWORD = System.getenv().getOrDefault("AFTERCARE_TEST_PG_PASSWORD", "");
+    private final JsonMapper mapper = JsonMapper.builder().findAndAddModules().build();
+    private final UUID org = UUID.randomUUID();
+
+    @Test
+    void onlyOneEditorWinsAndBothSavedVersionsSurviveReopening() throws Exception {
+        var store = store(org, "");
+        var peer = store(org, "");
+        UUID id = store.create(details("原始报修")).id();
+        List<Callable<Integer>> editors = List.of(
+                () -> edit(store, id, "甲方补录"), () -> edit(peer, id, "乙方补录"));
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var outcomes = pool.invokeAll(editors);
+            assertThat(List.of(outcomes.get(0).get(), outcomes.get(1).get())).containsExactlyInAnyOrder(200, 409);
+        }
+        var reopened = store(org, "");
+        var firstPage = reopened.history(id, null, 1);
+        assertThat(firstPage.items().getFirst().ticket().revision()).isEqualTo(2);
+        assertThat(reopened.history(id, firstPage.nextCursor(), 1).items().getFirst().ticket().details().symptom())
+                .isEqualTo("原始报修");
+        assertThatThrownBy(() -> store(UUID.randomUUID(), "").history(id, null, 30))
+                .isInstanceOfSatisfying(ResponseStatusException.class,
+                        failure -> assertThat(failure.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND));
+    }
+
+    @Test
+    void failureWritingSnapshotRollsBackCurrentVersion() throws Exception {
+        var store = store(org, "");
+        Ticket ticket = store.create(details("原始输入"));
+        // Force the history INSERT to fail after the current row UPDATE in the same transaction.
+        try (var connection = DriverManager.getConnection(URL, USER, PASSWORD);
+             var statement = connection.prepareStatement("""
+                     INSERT INTO aftercare_ticket_revision (org_id, ticket_id, revision, snapshot)
+                     SELECT org_id, ticket_id, 2, snapshot FROM aftercare_ticket_revision
+                     WHERE org_id = ? AND ticket_id = ? AND revision = 1
+                     """)) {
+            statement.setObject(1, org);
+            statement.setObject(2, ticket.id());
+            assertThat(statement.executeUpdate()).isEqualTo(1);
+        }
+        assertThatThrownBy(() -> store.replace(ticket.id(), 1, details("应回滚的修改")))
+                .isInstanceOfSatisfying(ResponseStatusException.class,
+                        failure -> assertThat(failure.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE));
+        assertThat(store.get(ticket.id()).revision()).isEqualTo(1);
+        assertThat(store.get(ticket.id()).details().symptom()).isEqualTo("原始输入");
+    }
+
+    @Test
+    void legacyImportPreservesDecisionAndDoesNotReplaceNewerData(@TempDir Path directory) throws Exception {
+        UUID id = UUID.randomUUID();
+        Path source = directory.resolve("legacy.json");
+        String file = """
+                {"%1$s":{"id":"%1$s","revision":4,"updatedAt":"2026-01-01T00:00:00Z",
+                  "details":{"symptom":"旧报修","faultType":"BED_LEVELING"},
+                  "routing":{"route":"STANDARD","intakeStatus":"READY","ruleVersion":"demo-1",
+                    "ruleId":"BED_LEVELING_CHECK","reason":"旧规则","missingFields":[]}}}
+                """.formatted(id);
+        Files.writeString(source, file);
+        var imported = store(org, source.toString());
+        assertThat(imported.get(id).revision()).isEqualTo(4);
+        assertThat(imported.history(id, null, 30).items().getFirst().source())
+                .isEqualTo(TicketRevision.Source.LEGACY_IMPORT);
+        imported.replace(id, 4, details("新版本"));
+        var reopened = store(org, source.toString());
+        assertThat(reopened.get(id).revision()).isEqualTo(5);
+        assertThat(reopened.history(id, null, 30).items().getLast().ticket().routing().ruleVersion()).isEqualTo("demo-1");
+        assertThat(Files.readString(source)).isEqualTo(file);
+    }
+
+    private TicketStore store(UUID orgId, String importFile) throws Exception {
+        return new TicketStore(new PostgresTicketStorage(mapper, URL, USER, PASSWORD, orgId, true, importFile),
+                new TicketRouting(false));
+    }
+
+    private Ticket.Details details(String symptom) {
+        return mapper.convertValue(Map.of("symptom", symptom), Ticket.Details.class);
+    }
+
+    private int edit(TicketStore store, UUID id, String symptom) {
+        try {
+            store.replace(id, 1, details(symptom));
+            return 200;
+        } catch (ResponseStatusException failure) {
+            return failure.getStatusCode().value();
+        }
+    }
+}

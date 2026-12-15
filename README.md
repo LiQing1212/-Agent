@@ -17,7 +17,7 @@ npm ci
 npm run dev
 ```
 
-在浏览器打开 [售后工单工作台](http://127.0.0.1:5173)。前端代理将 API 请求转给本机 8080 端口。单实例演示版将工单保存到 `backend/data/tickets.json`，重启后可以继续编辑。服务默认仅监听本机，请使用演示数据。
+在浏览器打开 [售后工单工作台](http://127.0.0.1:5173)。前端代理将 API 请求转给本机 8080 端口。服务默认仅监听本机，请使用演示数据。
 
 ## 分流规则与队列
 
@@ -31,12 +31,33 @@ mvn spring-boot:run "-Dspring-boot.run.arguments=--aftercare.routing.demo-sop-en
 
 登记 Prusa MK4 或 MK4S、首层附着差、纹理钢板、PLA，填齐基础资料并确认无报警、无安全信号，即可走演示标准检查。正式规程需由售后确认。旧 `demo-1` 工单保留已保存的分流结果，下一次补录时按评审规则重新判定。
 
+## 分流历史与存储
+
+进入工单详情后点击「查看历史」，可回看每一版的录入事实、队列、命中规则、待补信息和判定时间。历史按版本倒序分页。旧 JSON 文件中只有最后一版的工单，自该版本开始显示历史，并标为「旧工单导入」。
+
+默认使用单实例文件存储，保存到 `backend/data/tickets.json`。工单当前版本及历史一起写入临时文件，再原子替换。已有文件可直接打开，成功保存时写入新格式。
+
+如需运行 PostgreSQL 模式，在 PowerShell 中设置下列环境变量。先在目标数据库执行 `backend/src/main/resources/db/ticket-history.sql`，或在专用测试数据库首次启动时设置 `AFTERCARE_POSTGRES_INITIALIZE=true` 自动建表。
+
+```powershell
+$env:AFTERCARE_STORAGE = 'postgres'
+$env:AFTERCARE_POSTGRES_URL = 'jdbc:postgresql://127.0.0.1:5432/aftercare'
+$env:AFTERCARE_POSTGRES_USER = 'aftercare'
+# 从部署环境注入 AFTERCARE_POSTGRES_PASSWORD
+cd backend
+mvn spring-boot:run
+```
+
+可以用 `AFTERCARE_POSTGRES_IMPORT_FILE` 指向旧工单文件的绝对路径。导入时保留 UUID、版本和已有判定，源文件只读；再次启动会跳过同组织中已存在的工单。演示服务使用部署配置中的 `AFTERCARE_POSTGRES_ORG_ID` 固定组织，当前历史记录包含来源和时间，操作人需要接入企业身份服务后记录。
+
 ## 自测命令
 
 ```sh
 cd backend
 mvn test
 ```
+
+PostgreSQL 集成测试使用独立测试库。设置 `AFTERCARE_TEST_PG_URL`、`AFTERCARE_TEST_PG_USER` 和 `AFTERCARE_TEST_PG_PASSWORD` 后运行 `mvn test`，可验证并发版本、事务回滚和旧文件导入。
 
 ```sh
 cd frontend

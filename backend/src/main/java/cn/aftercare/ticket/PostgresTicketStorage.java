@@ -1,0 +1,192 @@
+package cn.aftercare.ticket;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.stereotype.Repository;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+
+@Repository
+@ConditionalOnProperty(name = "aftercare.storage", havingValue = "postgres")
+class PostgresTicketStorage implements TicketStorage {
+    private final ObjectMapper mapper;
+    private final String url;
+    private final String user;
+    private final String password;
+    private final UUID orgId;
+
+    PostgresTicketStorage(ObjectMapper mapper,
+                          @Value("${aftercare.postgres.url}") String url,
+                          @Value("${aftercare.postgres.user}") String user,
+                          @Value("${aftercare.postgres.password}") String password,
+                          @Value("${aftercare.postgres.org-id}") UUID orgId,
+                          @Value("${aftercare.postgres.initialize}") boolean initialize,
+                          @Value("${aftercare.postgres.import-file}") String importFile) throws SQLException, IOException {
+        this.mapper = mapper;
+        this.url = url;
+        this.user = user;
+        this.password = password;
+        this.orgId = orgId;
+        if (url.isBlank() || user.isBlank()) throw new IllegalArgumentException("PostgreSQL URL and user are required");
+        try (var connection = connect()) {
+            connection.setAutoCommit(false);
+            try {
+                if (initialize) createTables(connection);
+                if (!importFile.isBlank()) importFile(connection, Path.of(importFile));
+                connection.commit();
+            } catch (SQLException | IOException | RuntimeException ex) {
+                rollback(connection, ex);
+                throw ex;
+            }
+        }
+    }
+
+    private Connection connect() throws SQLException {
+        return DriverManager.getConnection(url, user, password);
+    }
+
+    private static void createTables(Connection connection) throws SQLException, IOException {
+        String schema = new ClassPathResource("db/ticket-history.sql").getContentAsString(StandardCharsets.UTF_8);
+        try (var statement = connection.createStatement()) {
+            for (String sql : schema.split(";")) {
+                if (!sql.isBlank()) statement.execute(sql);
+            }
+        }
+    }
+
+    private void importFile(Connection connection, Path path) throws IOException, SQLException {
+        if (!Files.isRegularFile(path)) throw new IOException("Ticket import file does not exist");
+        for (var history : FileTicketStorage.read(mapper, path).values()) {
+            if (insertCurrent(connection, history.getLast().ticket(), true) == 1) {
+                for (TicketRevision snapshot : history) insertRevision(connection, snapshot);
+            }
+        }
+    }
+
+    @Override
+    public List<Ticket> list() {
+        return query("""
+                SELECT snapshot FROM aftercare_ticket
+                WHERE org_id = ? ORDER BY updated_at DESC, ticket_id
+                """, Ticket.class);
+    }
+
+    @Override
+    public Ticket find(UUID id) {
+        var results = query("SELECT snapshot FROM aftercare_ticket WHERE org_id = ? AND ticket_id = ?", Ticket.class, id);
+        return results.isEmpty() ? null : results.getFirst();
+    }
+
+    @Override
+    public List<TicketRevision> revisions(UUID id, Long before, int limit) {
+        String sql = "SELECT snapshot FROM aftercare_ticket_revision WHERE org_id = ? AND ticket_id = ?";
+        String order = " ORDER BY revision DESC LIMIT ?";
+        return before == null ? query(sql + order, TicketRevision.class, id, limit)
+                : query(sql + " AND revision < ?" + order, TicketRevision.class, id, before, limit);
+    }
+
+    private <T> List<T> query(String sql, Class<T> type, Object... arguments) {
+        try (var connection = connect(); var statement = connection.prepareStatement(sql)) {
+            statement.setObject(1, orgId);
+            for (int index = 0; index < arguments.length; index++) {
+                statement.setObject(index + 2, arguments[index]);
+            }
+            try (var rows = statement.executeQuery()) {
+                List<T> results = new ArrayList<>();
+                while (rows.next()) results.add(mapper.readValue(rows.getString(1), type));
+                return results;
+            }
+        } catch (SQLException | IOException ex) {
+            throw TicketStorage.unavailable(ex);
+        }
+    }
+
+    @Override
+    public void append(TicketRevision snapshot, long expectedRevision) {
+        try (var connection = connect()) {
+            connection.setAutoCommit(false);
+            try {
+                Ticket ticket = snapshot.ticket();
+                int written = expectedRevision == 0 ? insertCurrent(connection, ticket, false)
+                        : updateCurrent(connection, ticket, expectedRevision);
+                if (written != 1) throw TicketStorage.conflict();
+                insertRevision(connection, snapshot);
+                connection.commit();
+            } catch (SQLException | IOException | RuntimeException ex) {
+                rollback(connection, ex);
+                throw ex;
+            }
+        } catch (SQLException | IOException ex) {
+            throw TicketStorage.unavailable(ex);
+        }
+    }
+
+    private int insertCurrent(Connection connection, Ticket ticket, boolean skipExisting)
+            throws SQLException, IOException {
+        String sql = """
+                INSERT INTO aftercare_ticket (org_id, ticket_id, revision, updated_at, snapshot)
+                VALUES (?, ?, ?, ?, ?::jsonb)
+                """;
+        if (skipExisting) sql += " ON CONFLICT (org_id, ticket_id) DO NOTHING";
+        try (var statement = connection.prepareStatement(sql)) {
+            statement.setObject(1, orgId);
+            statement.setObject(2, ticket.id());
+            bindSnapshot(statement, 3, ticket);
+            return statement.executeUpdate();
+        }
+    }
+
+    private int updateCurrent(Connection connection, Ticket ticket, long expectedRevision)
+            throws SQLException, IOException {
+        try (var statement = connection.prepareStatement("""
+                UPDATE aftercare_ticket SET revision = ?, updated_at = ?, snapshot = ?::jsonb
+                WHERE org_id = ? AND ticket_id = ? AND revision = ?
+                """)) {
+            bindSnapshot(statement, 1, ticket);
+            statement.setObject(4, orgId);
+            statement.setObject(5, ticket.id());
+            statement.setLong(6, expectedRevision);
+            return statement.executeUpdate();
+        }
+    }
+
+    private void bindSnapshot(PreparedStatement statement, int start, Ticket ticket) throws SQLException, IOException {
+        statement.setLong(start, ticket.revision());
+        statement.setObject(start + 1, ticket.updatedAt().atOffset(ZoneOffset.UTC));
+        statement.setString(start + 2, mapper.writeValueAsString(ticket));
+    }
+
+    private void insertRevision(Connection connection, TicketRevision snapshot) throws SQLException, IOException {
+        try (var statement = connection.prepareStatement("""
+                INSERT INTO aftercare_ticket_revision (org_id, ticket_id, revision, snapshot)
+                VALUES (?, ?, ?, ?::jsonb)
+                """)) {
+            statement.setObject(1, orgId);
+            statement.setObject(2, snapshot.ticket().id());
+            statement.setLong(3, snapshot.ticket().revision());
+            statement.setString(4, mapper.writeValueAsString(snapshot));
+            statement.executeUpdate();
+        }
+    }
+
+    private static void rollback(Connection connection, Exception failure) {
+        try {
+            connection.rollback();
+        } catch (SQLException ex) {
+            failure.addSuppressed(ex);
+        }
+    }
+}

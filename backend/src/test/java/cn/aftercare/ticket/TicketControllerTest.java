@@ -146,14 +146,17 @@ class TicketControllerTest {
                     .containsExactlyInAnyOrder(200, 409);
         }
         mvc.perform(get("/api/tickets/" + id)).andExpect(jsonPath("$.revision").value(2));
+        mvc.perform(get("/api/tickets/" + id + "/revisions"))
+                .andExpect(jsonPath("$.items.length()").value(2));
     }
 
     @Test
     void savedTicketIsReadableAfterStoreReopensAndAppearsInList() throws Exception {
         JsonNode ticket = create(complete());
         UUID id = UUID.fromString(ticket.get("id").asText());
-        var reopened = new TicketStore(mapper, directory.resolve("tickets.json").toString(), routing);
+        var reopened = new TicketStore(new FileTicketStorage(mapper, directory.resolve("tickets.json").toString()), routing);
         assertThat(reopened.get(id).routing().route()).isEqualTo(Ticket.Route.STANDARD);
+        assertThat(reopened.history(id, null, 30).items().getFirst().source()).isEqualTo(TicketRevision.Source.CREATED);
         mvc.perform(get("/api/tickets")).andExpect(jsonPath("$[*].id").value(
                 org.hamcrest.Matchers.hasItem(id.toString())));
     }
@@ -168,11 +171,57 @@ class TicketControllerTest {
                   "routing":{"route":"STANDARD","intakeStatus":"READY","ruleVersion":"demo-1",
                     "ruleId":"BED_LEVELING_CHECK","reason":"原演示规则","missingFields":[]}}}
                 """.formatted(id));
-        var reopened = new TicketStore(mapper, legacy.toString(), routing);
+        var reopened = new TicketStore(new FileTicketStorage(mapper, legacy.toString()), routing);
         assertThat(reopened.get(id).revision()).isEqualTo(2);
         assertThat(reopened.get(id).routing().ruleVersion()).isEqualTo("demo-1");
         assertThat(reopened.get(id).routing().queue()).isEqualTo(Ticket.Queue.STANDARD_CHECK);
         assertThat(reopened.get(id).details().alarmState()).isEqualTo(Ticket.AlarmState.UNKNOWN);
+        var imported = reopened.history(id, null, 30).items();
+        assertThat(imported).hasSize(1);
+        assertThat(imported.getFirst().source()).isEqualTo(TicketRevision.Source.LEGACY_IMPORT);
+        reopened.replace(id, 2, mapper.convertValue(complete(), Ticket.Details.class));
+        var afterRestart = new TicketStore(new FileTicketStorage(mapper, legacy.toString()), routing);
+        assertThat(afterRestart.history(id, null, 30).items().stream().map(entry -> entry.ticket().revision()))
+                .containsExactly(3L, 2L);
+        assertThat(afterRestart.history(id, null, 30).items().getLast().ticket().routing().ruleVersion())
+                .isEqualTo("demo-1");
+    }
+
+    @Test
+    void historyPagesKeepOriginalDecisionsAndRejectForeignCursors() throws Exception {
+        String id = create(Map.of("symptom", "初始报修")).get("id").asText();
+        mvc.perform(put("/api/tickets/" + id).contentType("application/json")
+                .content(mapper.writeValueAsString(Map.of("revision", 1, "details", complete()))))
+                .andExpect(status().isOk());
+        String body = mvc.perform(get("/api/tickets/" + id + "/revisions").param("limit", "1"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].ticket.revision").value(2))
+                .andExpect(jsonPath("$.items[0].ticket.routing.ruleId").value("R80_FIRST_LAYER"))
+                .andReturn().getResponse().getContentAsString();
+        String cursor = mapper.readTree(body).get("nextCursor").asText();
+        mvc.perform(get("/api/tickets/" + id + "/revisions").param("limit", "1").param("cursor", cursor))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.items.length()").value(1))
+                .andExpect(jsonPath("$.items[0].ticket.details.symptom").value("初始报修"))
+                .andExpect(jsonPath("$.items[0].ticket.routing.ruleId").value("R60_MISSING"));
+        String other = create(complete()).get("id").asText();
+        mvc.perform(get("/api/tickets/" + other + "/revisions").param("cursor", cursor))
+                .andExpect(status().isBadRequest());
+        mvc.perform(get("/api/tickets/" + id + "/revisions").param("limit", "101"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(get("/api/tickets/" + UUID.randomUUID() + "/revisions")).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void failedFileSaveDoesNotAdvanceCurrentVersionOrHistory() throws Exception {
+        var file = directory.resolve("write-failure.json");
+        var isolated = new TicketStore(new FileTicketStorage(mapper, file.toString()), routing);
+        var details = mapper.convertValue(complete(), Ticket.Details.class);
+        Ticket first = isolated.create(details);
+        java.nio.file.Files.move(file, directory.resolve("saved-for-test.json"));
+        java.nio.file.Files.createDirectory(file);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> isolated.replace(first.id(), 1, details))
+                .isInstanceOf(org.springframework.web.server.ResponseStatusException.class);
+        assertThat(isolated.get(first.id()).revision()).isEqualTo(1);
+        assertThat(isolated.history(first.id(), null, 30).items()).hasSize(1);
     }
 
     @Test

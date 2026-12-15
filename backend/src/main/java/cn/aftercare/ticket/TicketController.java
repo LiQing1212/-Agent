@@ -26,6 +26,12 @@ class TicketController {
         return store.get(id);
     }
 
+    @GetMapping("/{id}/revisions")
+    TicketRevision.Page history(@PathVariable UUID id, @RequestParam(required = false) String cursor,
+                                @RequestParam(defaultValue = "30") int limit) {
+        return store.history(id, cursor, limit);
+    }
+
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
     Ticket create(@RequestBody Ticket.Details details) {

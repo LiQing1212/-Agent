@@ -95,6 +95,42 @@ const latestTicket = ref(null)
 const choices = ref({})
 const uncertainSave = ref(false)
 const verifiedList = ref(false)
+const history = ref(newHistory())
+
+function newHistory() {
+  return { open: false, loading: false, items: [], nextCursor: null, loaded: false, error: '' }
+}
+
+async function loadHistory() {
+  if (!selected.value || history.value.loading) return
+  const view = history.value
+  view.open = true
+  view.loading = true
+  view.error = ''
+  try {
+    const params = new URLSearchParams({ limit: '10' })
+    if (view.nextCursor) params.set('cursor', view.nextCursor)
+    const page = await request('/' + selected.value.id + '/revisions?' + params)
+    view.items.push(...page.items)
+    view.nextCursor = page.nextCursor
+    view.loaded = true
+  } catch {
+    view.error = '暂时无法读取分流历史，请重试。'
+  } finally {
+    view.loading = false
+  }
+}
+
+function toggleHistory() {
+  if (history.value.open) history.value.open = false
+  else if (history.value.loaded || history.value.loading) history.value.open = true
+  else loadHistory()
+}
+
+const revisionSources = { CREATED: '首次登记', EDITED: '补录或修改', LEGACY_IMPORT: '旧工单导入' }
+const snapshotFields = ['orderNumber', 'serialNumber', 'deviceModel', 'symptom', 'faultType', 'printStage',
+  'plateType', 'material', 'alarmState', 'alarmCode', 'invoiceNumber', 'reportedSafety', 'warrantyDispute',
+  'conflictingEvidence', 'multipleCauses', 'standardCheckRepeated', 'priorChecks']
 
 function detailsOf(ticket) {
   return { ...draft(), ...ticket?.details }
@@ -203,6 +239,7 @@ function select(ticket) {
   choices.value = {}
   uncertainSave.value = false
   verifiedList.value = false
+  history.value = newHistory()
 }
 
 function openTicket(ticket) {
@@ -280,8 +317,10 @@ async function save() {
       body: JSON.stringify(ticket ? { revision: ticket.revision, details: form.value } : form.value),
     })
     updateList(saved)
+    const wasHistoryOpen = history.value.open
     select(saved)
     notice.value = '已保存并完成分流。'
+    if (wasHistoryOpen) loadHistory()
   } catch (failure) {
     if (ticket && failure.status === 409) versionConflict.value = true
     uncertainSave.value = !failure.status || [502, 504].includes(failure.status)
@@ -355,6 +394,45 @@ onMounted(refresh)
             <a :href="reference.url" target="_blank" rel="noopener noreferrer">{{ reference.id }}</a>
           </p>
         </div>
+        <section v-if="selected" class="history" aria-labelledby="history-title">
+          <div class="section-heading">
+            <h2 id="history-title">分流历史</h2>
+            <button type="button" class="secondary" :aria-expanded="history.open"
+                    aria-controls="history-content" @click="toggleHistory">
+              {{ history.open ? '收起历史' : '查看历史' }}
+            </button>
+          </div>
+          <div v-show="history.open" id="history-content">
+            <p v-if="history.loading" role="status">正在读取分流历史…</p>
+            <p v-if="history.error" role="alert" class="error">{{ history.error }}</p>
+            <p v-if="history.loaded && !history.items.length" class="hint">暂无分流记录。</p>
+            <ol class="history-list">
+              <li v-for="entry in history.items" :key="entry.ticket.revision">
+                <details>
+                  <summary>
+                    第 {{ entry.ticket.revision }} 版 · {{ revisionSources[entry.source] }} ·
+                    {{ queues[entry.ticket.routing.queue] }} · {{ routeLabel(entry.ticket.routing) }}
+                  </summary>
+                  <p class="hint">{{ new Date(entry.recordedAt).toLocaleString() }}</p>
+                  <p v-if="entry.source === 'LEGACY_IMPORT'" class="hint">保留旧版已有的判定。时间沿用原记录；更早的版本没有历史数据。</p>
+                  <p>{{ entry.ticket.routing.reason }}</p>
+                  <p>规则 {{ entry.ticket.routing.ruleId }} · 版本 {{ entry.ticket.routing.ruleVersion }}</p>
+                  <p v-if="entry.ticket.routing.missingFields.length">
+                    待补信息 · {{ entry.ticket.routing.missingFields.map(field => missingLabels[field] ?? field).join('、') }}
+                  </p>
+                  <dl>
+                    <template v-for="key in snapshotFields" :key="key">
+                      <dt>{{ fieldLabels[key] }}</dt>
+                      <dd>{{ displayField(key, entry.ticket.details[key]) }}</dd>
+                    </template>
+                  </dl>
+                </details>
+              </li>
+            </ol>
+            <button v-if="history.error || history.nextCursor" type="button" class="secondary"
+                    :disabled="history.loading" @click="loadHistory">{{ history.error ? '重试' : '加载更早版本' }}</button>
+          </div>
+        </section>
         <div v-if="versionConflict" class="compare" aria-label="版本对照">
           <strong>工单版本冲突</strong>
           <p v-if="!latestTicket">你的输入仍在表单中。读取最新版本后可逐项对照。</p>
@@ -495,6 +573,13 @@ textarea { resize: vertical; }
 .choices { margin-top: 6px; }
 .choices label { display: inline-flex; gap: 4px; margin: 0; }
 .primary { font-weight: 650; }
+.history { padding: 12px; margin-top: 12px; }
+.history-list { padding-inline-start: 20px; }
+.history-list details { padding-block: 5px; }
+.history-list summary { cursor: pointer; }
+.history-list dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; }
+.history-list dt { color: #4e625e; }
+.history-list dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 [aria-invalid="true"] { outline: 1px solid #a22728; }
 .error { color: #a22728; }
 :focus-visible { outline: 2px solid #267e67; outline-offset: 2px; }

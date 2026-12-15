@@ -1,0 +1,94 @@
+package cn.aftercare.ticket;
+
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.stereotype.Repository;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+@Repository
+@ConditionalOnProperty(name = "aftercare.storage", havingValue = "file", matchIfMissing = true)
+class FileTicketStorage implements TicketStorage {
+    private final ObjectMapper mapper;
+    private final Path file;
+    private Map<UUID, List<TicketRevision>> history;
+
+    FileTicketStorage(ObjectMapper mapper, @Value("${aftercare.ticket-file}") String file) throws IOException {
+        this.mapper = mapper;
+        this.file = Path.of(file).toAbsolutePath().normalize();
+        this.history = read(mapper, this.file);
+    }
+
+    static Map<UUID, List<TicketRevision>> read(ObjectMapper mapper, Path path) throws IOException {
+        if (Files.notExists(path)) return Map.of();
+        JsonNode root = mapper.readTree(path.toFile());
+        if (root.has("schemaVersion")) {
+            if (root.path("schemaVersion").asInt() != 1) throw new IOException("Unsupported ticket file version");
+            return mapper.treeToValue(root, FileFormat.class).history();
+        }
+        Map<UUID, Ticket> legacy = mapper.readerFor(new TypeReference<Map<UUID, Ticket>>() {}).readValue(root);
+        Map<UUID, List<TicketRevision>> snapshots = new HashMap<>();
+        for (Ticket ticket : legacy.values()) {
+            snapshots.put(ticket.id(), List.of(new TicketRevision(ticket, TicketRevision.Source.LEGACY_IMPORT,
+                    ticket.updatedAt())));
+        }
+        return snapshots;
+    }
+
+    @Override
+    public synchronized List<Ticket> list() {
+        return history.values().stream().map(items -> items.getLast().ticket())
+                .sorted(Comparator.comparing(Ticket::updatedAt).reversed().thenComparing(Ticket::id)).toList();
+    }
+
+    @Override
+    public synchronized Ticket find(UUID id) {
+        var items = history.get(id);
+        return items == null ? null : items.getLast().ticket();
+    }
+
+    @Override
+    public synchronized List<TicketRevision> revisions(UUID id, Long before, int limit) {
+        return history.getOrDefault(id, List.of()).reversed().stream()
+                .filter(item -> before == null || item.ticket().revision() < before)
+                .limit(limit).toList();
+    }
+
+    @Override
+    public synchronized void append(TicketRevision snapshot, long expectedRevision) {
+        UUID id = snapshot.ticket().id();
+        Ticket current = find(id);
+        if ((current == null ? 0 : current.revision()) != expectedRevision) throw TicketStorage.conflict();
+        Map<UUID, List<TicketRevision>> next = new HashMap<>(history);
+        var entries = new ArrayList<>(next.getOrDefault(id, List.of()));
+        entries.add(snapshot);
+        next.put(id, List.copyOf(entries));
+        try {
+            Files.createDirectories(file.getParent());
+            Path pending = Files.createTempFile(file.getParent(), "tickets-", ".tmp");
+            try {
+                mapper.writeValue(pending.toFile(), new FileFormat(1, next));
+                Files.move(pending, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(pending);
+            }
+        } catch (IOException ex) {
+            throw TicketStorage.unavailable(ex);
+        }
+        history = next;
+    }
+
+    record FileFormat(int schemaVersion, Map<UUID, List<TicketRevision>> history) {}
+}
