@@ -17,14 +17,17 @@ class TicketController {
     private final OrderEvidenceService orderEvidence;
     private final WarrantyEvidenceService warrantyEvidence;
     private final InventoryEvidenceService inventoryEvidence;
+    private final DeviceDocumentService documents;
 
     TicketController(TicketStore store, ObjectMapper mapper, OrderEvidenceService orderEvidence,
-                     WarrantyEvidenceService warrantyEvidence, InventoryEvidenceService inventoryEvidence) {
+                     WarrantyEvidenceService warrantyEvidence, InventoryEvidenceService inventoryEvidence,
+                     DeviceDocumentService documents) {
         this.store = store;
         this.mapper = mapper;
         this.orderEvidence = orderEvidence;
         this.warrantyEvidence = warrantyEvidence;
         this.inventoryEvidence = inventoryEvidence;
+        this.documents = documents;
     }
 
     @GetMapping(params = {"!route", "!intakeStatus", "!queue", "!cursor", "!limit"})
@@ -105,6 +108,24 @@ class TicketController {
     }
 
     record InventoryInput(long revision, String partNumber, String warehouseCode) {}
+
+    @PostMapping("/{id}/document-queries")
+    @ResponseStatus(HttpStatus.CREATED)
+    DeviceDocumentQuery searchDocuments(@PathVariable UUID id, @RequestBody DocumentInput input) {
+        return documents.search(id, input.revision(), input.searchText());
+    }
+
+    @GetMapping("/{id}/document-queries")
+    List<DeviceDocumentQuery> documentQueries(@PathVariable UUID id) {
+        return documents.list(id);
+    }
+
+    @GetMapping("/{id}/document-evidence/{evidenceId}")
+    DeviceDocumentQuery documentEvidence(@PathVariable UUID id, @PathVariable UUID evidenceId) {
+        return documents.get(id, evidenceId);
+    }
+
+    record DocumentInput(long revision, String searchText) {}
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)

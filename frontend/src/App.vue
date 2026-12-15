@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import OrderEvidencePanel from './OrderEvidencePanel.vue'
 import WarrantyEvidencePanel from './WarrantyEvidencePanel.vue'
 import InventoryEvidencePanel from './InventoryEvidencePanel.vue'
+import DeviceDocumentPanel from './DeviceDocumentPanel.vue'
 
 const statuses = {
   STANDARD: '标准工单',
@@ -440,6 +441,7 @@ onMounted(refresh)
         <OrderEvidencePanel v-if="selected" :ticket="selected" />
         <WarrantyEvidencePanel v-if="selected" :ticket="selected" />
         <InventoryEvidencePanel v-if="selected" :ticket="selected" />
+        <DeviceDocumentPanel v-if="selected" :ticket="selected" />
         <section v-if="selected" class="history" aria-labelledby="history-title">
           <div class="section-heading">
             <h2 id="history-title">分流历史</h2>

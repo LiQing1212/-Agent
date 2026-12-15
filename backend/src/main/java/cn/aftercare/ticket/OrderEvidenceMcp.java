@@ -42,7 +42,7 @@ class OrderEvidenceMcp {
     @Bean(destroyMethod = "close")
     McpStatelessSyncServer orderMcpServer(HttpServletStatelessServerTransport transport, OrderEvidenceService service,
                                          WarrantyEvidenceService warranty, InventoryEvidenceService inventory,
-                                         ObjectMapper mapper,
+                                         DeviceDocumentService documents, ObjectMapper mapper,
                                          @Value("${aftercare.evidence.mcp.ticket-id}") UUID scopedTicket) {
         if (scopedTicket == null) throw new IllegalArgumentException("Configure the ticket UUID granted to the MCP tool.");
         var schema = new McpSchema.JsonSchema("object", Map.of(
@@ -67,6 +67,13 @@ class OrderEvidenceMcp {
                 List.of("ticketId", "revision", "partNumber", "warehouseCode"), false, null, null);
         var inventoryTool = McpSchema.Tool.builder().name("read_part_inventory").inputSchema(inventorySchema)
                 .description("Read demo stock for a part and authorized warehouse using the saved ticket model.").build();
+        var documentSchema = new McpSchema.JsonSchema("object", Map.of(
+                "ticketId", Map.of("type", "string", "format", "uuid"),
+                "revision", Map.of("type", "integer", "minimum", 1),
+                "searchText", Map.of("type", "string", "minLength", 1, "maxLength", 200)),
+                List.of("ticketId", "revision", "searchText"), false, null, null);
+        var documentTool = McpSchema.Tool.builder().name("search_device_documents").inputSchema(documentSchema)
+                .description("Find versioned device document citations for the authorized ticket's saved model.").build();
         return McpServer.sync(transport).serverInfo("aftercare-order-evidence", "0.1.0")
                 .toolCall(tool, (context, request) -> call(request, scopedTicket, mapper, service::lookup))
                 .toolCall(warrantyTool, (context, request) -> call(request, scopedTicket, mapper, (id, revision) -> {
@@ -82,6 +89,12 @@ class OrderEvidenceMcp {
                         throw new IllegalArgumentException("Missing part number or warehouse code.");
                     }
                     return inventory.lookup(id, revision, part, warehouse);
+                }))
+                .toolCall(documentTool, (context, request) -> call(request, scopedTicket, mapper, (id, revision) -> {
+                    if (!(request.arguments().get("searchText") instanceof String text)) {
+                        throw new IllegalArgumentException("Missing search text.");
+                    }
+                    return documents.search(id, revision, text);
                 })).build();
     }
 

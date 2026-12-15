@@ -453,6 +453,36 @@ class TicketControllerTest {
         mvc.perform(get("/api/tickets/" + other + "/inventory-evidence/" + proof)).andExpect(status().isNotFound());
     }
 
+    @Test
+    void documentQueriesCaptureCitationsAndKeepExactCodesScopedToTheSavedModel() throws Exception {
+        String ticket = create(complete()).get("id").asText();
+        String result = mvc.perform(post("/api/tickets/" + ticket + "/document-queries")
+                        .contentType("application/json").content("{\"revision\":1,\"searchText\":\"报警 #26528\"}"))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.retrievalMethod").value("ALARM_CODE"))
+                .andExpect(jsonPath("$.citations.length()").value(1))
+                .andExpect(jsonPath("$.citations[0].title").value("Loadcell Timeout"))
+                .andExpect(jsonPath("$.citations[0].applicableModel").value("PRUSA_MK4S"))
+                .andExpect(jsonPath("$.citations[0].version").value("catalog-v1"))
+                .andExpect(jsonPath("$.citations[0].section").value("What happened?"))
+                .andReturn().getResponse().getContentAsString();
+        String proof = mapper.readTree(result).get("evidenceId").asText();
+        mvc.perform(get("/api/tickets/" + ticket + "/document-evidence/" + proof))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.citations[0].documentId").value("PRUSA-KB-405757"));
+        mvc.perform(post("/api/tickets/" + ticket + "/document-queries")
+                        .contentType("application/json").content("{\"revision\":1,\"searchText\":\"99999 负载传感器\"}"))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.status").value("NOT_FOUND"))
+                .andExpect(jsonPath("$.evidenceId").doesNotExist());
+        mvc.perform(post("/api/tickets/" + ticket + "/document-queries")
+                        .contentType("application/json").content("{\"revision\":2,\"searchText\":\"26528\"}"))
+                .andExpect(status().isConflict());
+        String other = create(Map.of("deviceModel", "X1-Carbon")).get("id").asText();
+        mvc.perform(post("/api/tickets/" + other + "/document-queries")
+                        .contentType("application/json").content("{\"revision\":1,\"searchText\":\"26528\"}"))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.status").value("NOT_FOUND"));
+        mvc.perform(get("/api/tickets/" + other + "/document-evidence/" + proof)).andExpect(status().isNotFound());
+        mvc.perform(get("/api/tickets/" + ticket + "/document-queries")).andExpect(jsonPath("$.length()").value(2));
+    }
+
     private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder inventoryLookup(
             String id, long revision, String part, String warehouse) throws Exception {
         return post("/api/tickets/" + id + "/inventory-queries").contentType("application/json")

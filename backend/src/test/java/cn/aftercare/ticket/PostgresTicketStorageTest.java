@@ -168,6 +168,24 @@ class PostgresTicketStorageTest {
         assertThat(foreign.findInventoryEvidence(ticket.id(), zero.evidenceId())).isNull();
     }
 
+    @Test
+    void deviceDocumentCitationSnapshotsSurviveReopeningAndStayWithinTheOrganization() throws Exception {
+        var storage = new PostgresTicketStorage(mapper, URL, USER, PASSWORD, org, true, "");
+        var tickets = new TicketStore(storage, new TicketRouting(false), new TicketDirectory(false), org);
+        var ticket = tickets.create(mapper.convertValue(Map.of("deviceModel", "PRUSA_MK4S"), Ticket.Details.class), null);
+        var citation = new DeviceDocumentQuery.Citation("PRUSA-KB-405757", "Loadcell Timeout", "PRUSA_MK4S",
+                "catalog-v1", "What happened?", "https://help.prusa3d.com/", "负载传感器采样超时");
+        var proof = new DeviceDocumentQuery(UUID.randomUUID(), UUID.randomUUID(), ticket.id(), 1, "PRUSA_MK4S",
+                "26528", "DEVICE_DOCUMENT_CATALOG", java.time.Instant.now(), DeviceDocumentQuery.Status.FOUND,
+                "DOCUMENTS_MATCHED", "ALARM_CODE", List.of(citation));
+        storage.saveDocumentQuery(proof);
+        var reopened = new PostgresTicketStorage(mapper, URL, USER, PASSWORD, org, true, "");
+        assertThat(reopened.findDocumentEvidence(ticket.id(), proof.evidenceId())).isEqualTo(proof);
+        assertThat(reopened.documentQueries(ticket.id(), 30)).containsExactly(proof);
+        var foreign = new PostgresTicketStorage(mapper, URL, USER, PASSWORD, UUID.randomUUID(), true, "");
+        assertThat(foreign.findDocumentEvidence(ticket.id(), proof.evidenceId())).isNull();
+    }
+
     private Ticket.Details details(String symptom) {
         return mapper.convertValue(Map.of("symptom", symptom), Ticket.Details.class);
     }

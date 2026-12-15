@@ -1,0 +1,28 @@
+[
+  {
+    "alarmCode": "26528",
+    "keywords": ["loadcell", "负载传感器", "压力传感器", "采样超时", "loadcell timeout"],
+    "citation": {
+      "documentId": "PRUSA-KB-405757",
+      "title": "Loadcell Timeout",
+      "applicableModel": "PRUSA_MK4S",
+      "version": "catalog-v1",
+      "section": "What happened?",
+      "sourceUrl": "https://help.prusa3d.com/article/loadcell-timeout-31528-core-one-35528-core-one-l-26528-mk4s-36528-core-one-indx-13528-mk4-27528-mk3-9s-21528-mk3-9_405757?product=mk4s",
+      "summary": "MK4S 报警 26528 对应负载传感器采样超时，表示固件未在预期时间内收到测量样本。"
+    }
+  },
+  {
+    "alarmCode": "26524",
+    "keywords": ["loadcell", "负载传感器", "压力传感器", "去皮", "tare error"],
+    "citation": {
+      "documentId": "PRUSA-KB-405725",
+      "title": "Loadcell Tare Error",
+      "applicableModel": "PRUSA_MK4S",
+      "version": "catalog-v1",
+      "section": "What happened?",
+      "sourceUrl": "https://help.prusa3d.com/article/loadcell-tare-error-31524-core-one-35524-core-one-l-26524-mk4s-13524-mk4-27524-mk3-9s-21524-mk3-9_405725?product=mk4s",
+      "summary": "MK4S 报警 26524 对应负载传感器归零异常，可参考原文核对报警含义。"
+    }
+  }
+]

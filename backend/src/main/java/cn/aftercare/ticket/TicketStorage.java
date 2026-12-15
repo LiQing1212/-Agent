@@ -37,6 +37,12 @@ interface TicketStorage {
 
     InventoryQuery findInventoryEvidence(UUID ticketId, UUID evidenceId);
 
+    void saveDocumentQuery(DeviceDocumentQuery query);
+
+    List<DeviceDocumentQuery> documentQueries(UUID ticketId, int limit);
+
+    DeviceDocumentQuery findDocumentEvidence(UUID ticketId, UUID evidenceId);
+
     static ResponseStatusException conflict() {
         return conflict(null);
     }

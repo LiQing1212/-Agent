@@ -44,7 +44,7 @@ class PostgresTicketStorage implements TicketStorage {
         try (var connection = connect()) {
             connection.setAutoCommit(false);
             try {
-                if (initialize) createTables(connection);
+                if (initialize) applySchema(connection, "db/ticket-history.sql");
                 if (!importFile.isBlank()) importFile(connection, Path.of(importFile));
                 connection.commit();
             } catch (SQLException | IOException | RuntimeException ex) {
@@ -54,12 +54,12 @@ class PostgresTicketStorage implements TicketStorage {
         }
     }
 
-    private Connection connect() throws SQLException {
+    Connection connect() throws SQLException {
         return DriverManager.getConnection(url, user, password);
     }
 
-    private static void createTables(Connection connection) throws SQLException, IOException {
-        String schema = new ClassPathResource("db/ticket-history.sql").getContentAsString(StandardCharsets.UTF_8);
+    static void applySchema(Connection connection, String resource) throws SQLException, IOException {
+        String schema = new ClassPathResource(resource).getContentAsString(StandardCharsets.UTF_8);
         try (var statement = connection.createStatement()) {
             for (String sql : schema.split(";")) {
                 if (!sql.isBlank()) statement.execute(sql);
@@ -82,6 +82,9 @@ class PostgresTicketStorage implements TicketStorage {
                 }
                 for (InventoryQuery query : source.inventoryEvidence().getOrDefault(ticketId, List.of())) {
                     insertInventoryQuery(connection, query);
+                }
+                for (DeviceDocumentQuery query : source.documentEvidence().getOrDefault(ticketId, List.of())) {
+                    insertDocumentQuery(connection, query);
                 }
             }
         }
@@ -438,5 +441,50 @@ class PostgresTicketStorage implements TicketStorage {
         return query("""
                 SELECT snapshot FROM aftercare_inventory_query WHERE org_id = ? AND ticket_id = ? AND evidence_id = ?
                 """, InventoryQuery.class, ticketId, evidenceId).stream().findFirst().orElse(null);
+    }
+
+    @Override
+    public void saveDocumentQuery(DeviceDocumentQuery query) {
+        try (var connection = connect()) {
+            insertDocumentQuery(connection, query);
+        } catch (SQLException | IOException ex) {
+            throw TicketStorage.unavailable(ex);
+        }
+    }
+
+    private void insertDocumentQuery(Connection connection, DeviceDocumentQuery query) throws SQLException, IOException {
+        try (var statement = connection.prepareStatement("""
+                INSERT INTO aftercare_device_document_query
+                    (org_id, query_id, evidence_id, ticket_id, ticket_revision,
+                     device_model, queried_at, status, snapshot)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb)
+                """)) {
+            statement.setObject(1, orgId);
+            statement.setObject(2, query.queryId());
+            statement.setObject(3, query.evidenceId());
+            statement.setObject(4, query.ticketId());
+            statement.setLong(5, query.ticketRevision());
+            statement.setString(6, query.deviceModel());
+            statement.setObject(7, query.queriedAt().atOffset(ZoneOffset.UTC));
+            statement.setString(8, query.status().name());
+            statement.setString(9, mapper.writeValueAsString(query));
+            statement.executeUpdate();
+        }
+    }
+
+    @Override
+    public List<DeviceDocumentQuery> documentQueries(UUID ticketId, int limit) {
+        return query("""
+                SELECT snapshot FROM aftercare_device_document_query WHERE org_id = ? AND ticket_id = ?
+                ORDER BY queried_at DESC, query_id DESC LIMIT ?
+                """, DeviceDocumentQuery.class, ticketId, limit);
+    }
+
+    @Override
+    public DeviceDocumentQuery findDocumentEvidence(UUID ticketId, UUID evidenceId) {
+        return query("""
+                SELECT snapshot FROM aftercare_device_document_query
+                WHERE org_id = ? AND ticket_id = ? AND evidence_id = ?
+                """, DeviceDocumentQuery.class, ticketId, evidenceId).stream().findFirst().orElse(null);
     }
 }
