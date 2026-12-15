@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 
 const statuses = {
   STANDARD: '标准工单',
@@ -17,6 +17,12 @@ const missingLabels = {
   ORDER_OR_SERIAL: '订单号或设备序列号', MODEL: '设备型号', SYMPTOM: '故障描述',
   ALARM_CODE: '报警原始码', PRINT_STAGE: '发生阶段', PLATE_TYPE: '打印板',
   MATERIAL: '耗材', INVOICE_NUMBER: '原始发票号', WARRANTY_SERIAL: '设备序列号（核保）',
+}
+const missingTargets = {
+  ORDER_OR_SERIAL: 'orderNumber', MODEL: 'deviceModel', SYMPTOM: 'symptom', ALARM_CODE: 'alarmCode',
+  PRINT_STAGE: 'printStage', PLATE_TYPE: 'plateType', MATERIAL: 'material',
+  INVOICE_NUMBER: 'invoiceNumber', WARRANTY_SERIAL: 'serialNumber',
+  '订单号或设备序列号': 'orderNumber', '设备型号': 'deviceModel', '故障描述': 'symptom',
 }
 const nextActions = {
   ESCALATE_SAFETY: '转人工处理，暂停常规复测。',
@@ -47,6 +53,23 @@ const flags = [
   ['warrantyDispute', '存在保修争议'],
   ['standardCheckRepeated', '完成标准检查后仍复现'],
 ]
+const faultTypes = {
+  UNKNOWN: '待确认', FIRST_LAYER_ADHESION: '首层附着差',
+  BED_LEVELING: '打印平台调平异常', OTHER: '其他故障',
+}
+const safetyOptions = {
+  UNKNOWN: '待核实', NO_SIGNAL_CONFIRMED: '已核对，未见安全信号',
+  RISK_REPORTED: '已报告冒烟、火花或其他安全风险',
+}
+const fieldLabels = {
+  ...Object.fromEntries(textFields), ...Object.fromEntries(flags),
+  ...Object.fromEntries(selectFields.map(({ key, label }) => [key, label])),
+  symptom: '故障描述', priorChecks: '已尝试操作', faultType: '故障类型', reportedSafety: '安全风险',
+}
+const optionLabels = {
+  ...Object.fromEntries(selectFields.map(({ key, options }) => [key, options])),
+  faultType: faultTypes, reportedSafety: safetyOptions,
+}
 const draft = () => ({
   orderNumber: '', serialNumber: '', deviceModel: '', symptom: '',
   alarmCode: '', priorChecks: '', faultType: 'UNKNOWN',
@@ -65,6 +88,92 @@ const form = ref(draft())
 const busy = ref(false)
 const error = ref('')
 const notice = ref('')
+const fieldErrors = ref({})
+const revealedFields = ref([])
+const versionConflict = ref(false)
+const latestTicket = ref(null)
+const choices = ref({})
+const uncertainSave = ref(false)
+const verifiedList = ref(false)
+
+function detailsOf(ticket) {
+  return { ...draft(), ...ticket?.details }
+}
+
+function comparable(value) {
+  return typeof value === 'string' ? value.trim() : value
+}
+
+const hasChanges = computed(() => {
+  const original = detailsOf(selected.value)
+  return Object.keys(original).some(key => comparable(original[key]) !== comparable(form.value[key]))
+})
+const hasUnsavedWork = computed(() => hasChanges.value || uncertainSave.value)
+const localMissing = computed(() => {
+  const fields = []
+  if (!form.value.orderNumber.trim() && !form.value.serialNumber.trim()) fields.push('ORDER_OR_SERIAL')
+  if (!form.value.deviceModel.trim()) fields.push('MODEL')
+  if (!form.value.symptom.trim()) fields.push('SYMPTOM')
+  if (form.value.alarmState === 'REPORTED' && !form.value.alarmCode.trim()) fields.push('ALARM_CODE')
+  if (form.value.faultType === 'FIRST_LAYER_ADHESION') {
+    if (form.value.printStage === 'UNKNOWN') fields.push('PRINT_STAGE')
+    if (form.value.plateType === 'UNKNOWN') fields.push('PLATE_TYPE')
+    if (!form.value.material.trim()) fields.push('MATERIAL')
+  }
+  if (form.value.warrantyDispute && !form.value.invoiceNumber.trim()) fields.push('INVOICE_NUMBER')
+  if (form.value.warrantyDispute && !form.value.serialNumber.trim()) fields.push('WARRANTY_SERIAL')
+  return fields
+})
+
+const differences = computed(() => {
+  if (!latestTicket.value) return []
+  const original = detailsOf(selected.value)
+  const latest = detailsOf(latestTicket.value)
+  return Object.keys(original).flatMap(key => {
+    const mine = comparable(form.value[key])
+    const theirs = comparable(latest[key])
+    const before = comparable(original[key])
+    if (mine === theirs || (mine === before && theirs === before)) return []
+    const locked = key === 'reportedSafety' && theirs === 'RISK_REPORTED'
+    const bothChanged = mine !== before && theirs !== before
+    return [{ key, mine, theirs, decision: locked || mine === before ? 'latest' : bothChanged ? null : 'mine' }]
+  })
+})
+const canMerge = computed(() => differences.value.every(row => row.decision || choices.value[row.key]))
+
+function displayField(key, value) {
+  if (typeof value === 'boolean') return value ? '是' : '否'
+  return optionLabels[key]?.[value] ?? (value || '未填写')
+}
+
+function showField(key) {
+  if (revealedFields.value.includes(key) || fieldErrors.value[key]) return true
+  if (key === 'alarmCode') return form.value.alarmState === 'REPORTED' || Boolean(form.value.alarmCode)
+  if (key === 'invoiceNumber') return form.value.warrantyDispute || Boolean(form.value.invoiceNumber)
+  if (key === 'plateType' || key === 'material') {
+    return form.value.faultType === 'FIRST_LAYER_ADHESION' ||
+      (key === 'plateType' ? form.value.plateType !== 'UNKNOWN' : Boolean(form.value.material))
+  }
+  return true
+}
+
+async function focusField(key) {
+  if (!key) return
+  if (!revealedFields.value.includes(key)) revealedFields.value.push(key)
+  await nextTick()
+  document.getElementById('ticket-' + key)?.focus()
+}
+
+function warnBeforeLeaving(event) {
+  event.preventDefault()
+  event.returnValue = ''
+}
+
+watch(hasUnsavedWork, pending => {
+  if (pending) window.addEventListener('beforeunload', warnBeforeLeaving)
+  else window.removeEventListener('beforeunload', warnBeforeLeaving)
+})
+onUnmounted(() => window.removeEventListener('beforeunload', warnBeforeLeaving))
 
 async function request(path = '', options = {}) {
   const response = await fetch('/api/tickets' + path, options)
@@ -72,19 +181,38 @@ async function request(path = '', options = {}) {
     const messages = {
       400: '工单字段有误，请检查后重试。',
       404: '找不到该工单。',
-      409: '工单已更新。请刷新列表并重新打开工单。',
+      409: '有人更新了工单。你填写的内容已保留。',
       503: '服务暂时无法保存工单，请重试。',
     }
-    throw new Error(messages[response.status] ?? '工单服务请求失败。')
+    const error = new Error(messages[response.status] ?? '工单服务请求失败。')
+    error.status = response.status
+    throw error
   }
   return response.json()
 }
 
 function select(ticket) {
   selected.value = ticket
-  form.value = { ...draft(), ...ticket?.details }
+  form.value = detailsOf(ticket)
   error.value = ''
   notice.value = ''
+  fieldErrors.value = {}
+  revealedFields.value = []
+  versionConflict.value = false
+  latestTicket.value = null
+  choices.value = {}
+  uncertainSave.value = false
+  verifiedList.value = false
+}
+
+function openTicket(ticket) {
+  if (ticket && ticket.id === selected.value?.id) return
+  if (hasUnsavedWork.value && !window.confirm('当前输入还未确认保存，仍要离开这张工单吗？')) return
+  select(ticket)
+}
+
+function updateList(ticket) {
+  tickets.value = [ticket, ...tickets.value.filter(item => item.id !== ticket.id)]
 }
 
 async function refresh() {
@@ -92,17 +220,58 @@ async function refresh() {
   error.value = ''
   try {
     tickets.value = await request()
+    if (uncertainSave.value) verifiedList.value = true
   } catch (failure) {
-    error.value = failure.message
+    error.value = failure.status ? failure.message : '无法刷新工单列表，请检查连接后重试。'
   } finally {
     busy.value = false
   }
 }
 
-async function save() {
+async function readLatest() {
+  if (!selected.value || busy.value) return
   busy.value = true
   error.value = ''
+  try {
+    latestTicket.value = await request('/' + selected.value.id)
+    choices.value = {}
+    updateList(latestTicket.value)
+  } catch {
+    error.value = '暂时无法读取最新版本，你填写的内容已保留。'
+  } finally {
+    busy.value = false
+  }
+}
+
+function applyMerge() {
+  if (!latestTicket.value || !canMerge.value) return
+  const merged = detailsOf(latestTicket.value)
+  for (const row of differences.value) {
+    if ((row.decision ?? choices.value[row.key]) === 'mine') merged[row.key] = form.value[row.key]
+  }
+  select(latestTicket.value)
+  form.value = merged
+  notice.value = hasChanges.value ? '已合并到最新版本，请核对后再保存。' : '已载入最新版本，当前没有待保存的改动。'
+}
+
+function validate() {
+  const limits = { ...Object.fromEntries(textFields.map(([key]) => [key, 100])), symptom: 4000, priorChecks: 4000 }
+  fieldErrors.value = Object.fromEntries(Object.entries(limits).flatMap(([key, limit]) =>
+    form.value[key].trim().length > limit ? [[key, '最多填写 ' + limit + ' 个字符。']] : [],
+  ))
+  return Object.keys(fieldErrors.value)[0]
+}
+
+async function save() {
+  if (busy.value || versionConflict.value || uncertainSave.value) return
+  error.value = ''
   notice.value = ''
+  const invalidField = validate()
+  if (invalidField) {
+    await focusField(invalidField)
+    return
+  }
+  busy.value = true
   const ticket = selected.value
   try {
     const saved = await request(ticket ? '/' + ticket.id : '', {
@@ -110,11 +279,15 @@ async function save() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(ticket ? { revision: ticket.revision, details: form.value } : form.value),
     })
-    tickets.value = [saved, ...tickets.value.filter(item => item.id !== saved.id)]
+    updateList(saved)
     select(saved)
     notice.value = '已保存并完成分流。'
   } catch (failure) {
-    error.value = failure.message
+    if (ticket && failure.status === 409) versionConflict.value = true
+    uncertainSave.value = !failure.status || [502, 504].includes(failure.status)
+    error.value = uncertainSave.value
+      ? '暂时无法确认是否保存成功。输入已保留，请先核对工单列表。'
+      : failure.message
   } finally {
     busy.value = false
   }
@@ -130,7 +303,7 @@ onMounted(refresh)
         <h1>售后工单工作台</h1>
         <p>登记设备故障，补充工单信息并查看规则分流结果。</p>
       </div>
-      <button type="button" :disabled="busy" @click="select(null)">新建工单</button>
+      <button type="button" :disabled="busy" @click="openTicket(null)">新建工单</button>
     </header>
     <div class="workspace">
       <aside aria-labelledby="list-title">
@@ -149,7 +322,7 @@ onMounted(refresh)
         <ul v-else>
           <li v-for="ticket in visibleTickets" :key="ticket.id">
             <button type="button" class="ticket" :disabled="busy" :aria-pressed="selected?.id === ticket.id"
-                    @click="select(ticket)">
+                    @click="openTicket(ticket)">
               <strong>{{ ticket.details.deviceModel || '未填写设备型号' }}</strong>
               <span>{{ queues[ticket.routing.queue] }} · {{ routeLabel(ticket.routing) }} · {{ ticket.id.slice(0, 8) }}</span>
               <span class="preview">{{ ticket.details.symptom || '未填写故障描述' }}</span>
@@ -164,49 +337,91 @@ onMounted(refresh)
           <p v-if="selected.routing.queue">处理队列 · {{ queues[selected.routing.queue] }}</p>
           <p>{{ selected.routing.reason }}</p>
           <p v-if="selected.routing.nextAction">下一步 · {{ nextActions[selected.routing.nextAction] }}</p>
-          <p v-if="selected.routing.missingFields.length">
-            待补信息 · {{ selected.routing.missingFields.map(field => missingLabels[field] ?? field).join('、') }}
-          </p>
+          <div v-if="selected.routing.missingFields.length" class="missing">
+            <strong>上次保存时的待补信息</strong>
+            <ul class="field-links">
+              <li v-for="field in selected.routing.missingFields" :key="field">
+                <button v-if="missingTargets[field]" type="button" class="secondary field-link"
+                        :disabled="busy || Boolean(latestTicket)" @click="focusField(missingTargets[field])">
+                  {{ missingLabels[field] ?? field }}
+                </button>
+                <span v-else>{{ missingLabels[field] ?? field }}</span>
+              </li>
+            </ul>
+          </div>
           <small>规则 {{ selected.routing.ruleId }} · 版本 {{ selected.routing.ruleVersion }}</small>
           <p v-for="reference in selected.routing.references" :key="reference.id">
             {{ reference.type === 'DEMO_SOP' ? '演示规程' : '厂商资料' }} ·
             <a :href="reference.url" target="_blank" rel="noopener noreferrer">{{ reference.id }}</a>
           </p>
         </div>
-        <form @submit.prevent="save">
-          <fieldset :disabled="busy">
+        <div v-if="versionConflict" class="compare" aria-label="版本对照">
+          <strong>工单版本冲突</strong>
+          <p v-if="!latestTicket">你的输入仍在表单中。读取最新版本后可逐项对照。</p>
+          <button type="button" class="secondary" :disabled="busy" @click="readLatest">
+            {{ latestTicket ? '重新读取最新版本' : '查看最新版本' }}
+          </button>
+          <template v-if="latestTicket">
+            <p>你开始编辑的是第 {{ selected.revision }} 版，服务器当前是第 {{ latestTicket.revision }} 版。</p>
+            <p v-if="!differences.length">两份内容一致。</p>
+            <fieldset v-for="row in differences" :key="row.key" class="compare-row">
+              <legend>{{ fieldLabels[row.key] }}</legend>
+              <div class="fields">
+                <div><small>你的输入</small><p class="compare-value">{{ displayField(row.key, row.mine) }}</p></div>
+                <div><small>最新版本</small><p class="compare-value">{{ displayField(row.key, row.theirs) }}</p></div>
+              </div>
+              <p v-if="row.decision">{{ row.decision === 'mine' ? '保留你的修改' : '沿用最新版本' }}</p>
+              <div v-else class="choices">
+                <label><input v-model="choices[row.key]" type="radio" :name="'merge-' + row.key" value="mine"> 用我的输入</label>
+                <label><input v-model="choices[row.key]" type="radio" :name="'merge-' + row.key" value="latest"> 用最新版本</label>
+              </div>
+            </fieldset>
+            <button type="button" class="primary" :disabled="busy || !canMerge" @click="applyMerge">确认合并，继续编辑</button>
+          </template>
+        </div>
+        <form novalidate @submit.prevent="save">
+          <fieldset :disabled="busy || Boolean(latestTicket)">
             <legend>设备与故障信息</legend>
-            <div class="fields">
-              <label v-for="[key, label] in textFields" :key="key">
-                {{ label }}
-                <input v-model="form[key]" maxlength="100">
-              </label>
-              <label v-for="field in selectFields" :key="field.key">
-                {{ field.label }}
-                <select v-model="form[field.key]">
-                  <option v-for="(label, key) in field.options" :key="key" :value="key">{{ label }}</option>
-                </select>
-              </label>
-            </div>
-            <p class="hint">订单号与设备序列号至少填写一项，可先保存后补录。</p>
-            <label>故障描述<textarea v-model="form.symptom" rows="3" maxlength="4000"></textarea></label>
-            <label>已尝试操作<textarea v-model="form.priorChecks" rows="2" maxlength="4000"></textarea></label>
             <label>故障类型
-              <select v-model="form.faultType">
-                <option value="UNKNOWN">待确认</option>
-                <option value="FIRST_LAYER_ADHESION">首层附着差</option>
-                <option value="BED_LEVELING">打印平台调平异常</option>
-                <option value="OTHER">其他故障</option>
+              <select id="ticket-faultType" v-model="form.faultType">
+                <option v-for="(label, key) in faultTypes" :key="key" :value="key">{{ label }}</option>
               </select>
             </label>
+            <div class="fields">
+              <template v-for="[key, label] in textFields" :key="key">
+                <label v-if="showField(key)">
+                  {{ label }}
+                  <input :id="'ticket-' + key" v-model="form[key]" maxlength="100"
+                         :aria-invalid="fieldErrors[key] ? 'true' : undefined"
+                         :aria-describedby="fieldErrors[key] ? 'error-' + key : undefined"
+                         @input="delete fieldErrors[key]">
+                  <small v-if="fieldErrors[key]" :id="'error-' + key" class="error">{{ fieldErrors[key] }}</small>
+                </label>
+              </template>
+              <template v-for="field in selectFields" :key="field.key">
+                <label v-if="showField(field.key)">
+                  {{ field.label }}
+                  <select :id="'ticket-' + field.key" v-model="form[field.key]">
+                    <option v-for="(label, key) in field.options" :key="key" :value="key">{{ label }}</option>
+                  </select>
+                </label>
+              </template>
+            </div>
+            <p class="hint">订单号与设备序列号至少填写一项，可先保存后补录。</p>
+            <label v-for="[key, rows] in [['symptom', 3], ['priorChecks', 2]]" :key="key">
+              {{ fieldLabels[key] }}
+              <textarea :id="'ticket-' + key" v-model="form[key]" :rows="rows" maxlength="4000"
+                        :aria-invalid="fieldErrors[key] ? 'true' : undefined"
+                        :aria-describedby="fieldErrors[key] ? 'error-' + key : undefined"
+                        @input="delete fieldErrors[key]"></textarea>
+              <small v-if="fieldErrors[key]" :id="'error-' + key" class="error">{{ fieldErrors[key] }}</small>
+            </label>
           </fieldset>
-          <fieldset class="flags" :disabled="busy">
+          <fieldset class="flags" :disabled="busy || Boolean(latestTicket)">
             <legend>需要进一步调查的情况</legend>
             <label class="safety-status">安全风险
-              <select v-model="form.reportedSafety" :disabled="selected?.details.reportedSafety === 'RISK_REPORTED'">
-                <option value="UNKNOWN">待核实</option>
-                <option value="NO_SIGNAL_CONFIRMED">已核对，未见安全信号</option>
-                <option value="RISK_REPORTED">已报告冒烟、火花或其他安全风险</option>
+              <select id="ticket-reportedSafety" v-model="form.reportedSafety" :disabled="selected?.details.reportedSafety === 'RISK_REPORTED'">
+                <option v-for="(label, key) in safetyOptions" :key="key" :value="key">{{ label }}</option>
               </select>
             </label>
             <p v-if="selected?.details.reportedSafety === 'RISK_REPORTED'" class="hint">安全队列需由授权人员核查后解除。</p>
@@ -214,9 +429,23 @@ onMounted(refresh)
               <input v-model="form[key]" type="checkbox"> {{ label }}
             </label>
           </fieldset>
-          <button type="submit" :disabled="busy">保存并分流</button>
+          <div v-if="localMissing.length" class="missing">
+            <strong>当前还可补录</strong>
+            <ul class="field-links">
+              <li v-for="field in localMissing" :key="field">
+                <button type="button" class="secondary field-link" :disabled="busy || Boolean(latestTicket)"
+                        @click="focusField(missingTargets[field])">{{ missingLabels[field] }}</button>
+              </li>
+            </ul>
+          </div>
+          <button type="submit" :disabled="busy || versionConflict || uncertainSave">保存并分流</button>
           <p v-if="error" role="alert" class="error">{{ error }}</p>
           <p v-if="notice" role="status">{{ notice }}</p>
+          <div v-if="uncertainSave" class="choices">
+            <button type="button" class="secondary" :disabled="busy" @click="refresh">刷新工单列表核对</button>
+            <button type="button" class="secondary" :disabled="busy || !verifiedList"
+                    @click="uncertainSave = false; error = ''">已核对，继续编辑</button>
+          </div>
         </form>
       </section>
     </div>
@@ -255,6 +484,18 @@ label { display: grid; gap: 4px; margin: 0 0 10px; }
 input:not([type="checkbox"]), select, textarea { width: 100%; padding: 7px 9px; border: 1px solid #9eb8af; border-radius: 6px; background: #fff; color: inherit; }
 textarea { resize: vertical; }
 .flags label { display: flex; gap: 8px; align-items: center; }
+.missing { margin: 10px 0; }
+.missing strong { font-size: .9rem; }
+.field-links, .choices { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.field-links { margin: 5px 0; }
+.field-link { font-size: .85rem; padding: 3px 8px; }
+.compare { border: 1px solid #dfcfb0; background: #fffbf2; border-radius: 8px; padding: 12px; margin-top: 14px; }
+.compare-row { background: #fff; margin: 10px 0; }
+.compare-value { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 0; }
+.choices { margin-top: 6px; }
+.choices label { display: inline-flex; gap: 4px; margin: 0; }
+.primary { font-weight: 650; }
+[aria-invalid="true"] { outline: 1px solid #a22728; }
 .error { color: #a22728; }
 :focus-visible { outline: 2px solid #267e67; outline-offset: 2px; }
 @media (max-width: 650px) {
