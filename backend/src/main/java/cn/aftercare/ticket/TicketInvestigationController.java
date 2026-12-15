@@ -1,0 +1,98 @@
+package cn.aftercare.ticket;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ResponseStatusException;
+
+import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.util.List;
+import java.util.UUID;
+
+@RestController
+@RequestMapping("/api/tickets/{ticketId}/investigation")
+class TicketInvestigationController {
+    private final TicketStore tickets;
+    private final ObjectMapper mapper;
+    private final URI baseUrl;
+    private final UUID orgId;
+    private final String token;
+    private final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
+
+    TicketInvestigationController(TicketStore tickets, ObjectMapper mapper,
+                                  @Value("${aftercare.postgres.org-id}") UUID orgId,
+                                  @Value("${aftercare.investigation.base-url}") URI baseUrl,
+                                  @Value("${aftercare.investigation.token}") String token) {
+        if (!"http".equals(baseUrl.getScheme()) || !"127.0.0.1".equals(baseUrl.getHost())
+                || baseUrl.getUserInfo() != null || baseUrl.getQuery() != null || baseUrl.getFragment() != null) {
+            throw new IllegalArgumentException("The investigation service must use a loopback HTTP address");
+        }
+        if (!token.isEmpty() && (token.length() < 32 || !token.chars().allMatch(character -> character > 32 && character < 127))) {
+            throw new IllegalArgumentException("Set a private investigation token of at least 32 ASCII characters");
+        }
+        this.tickets = tickets;
+        this.mapper = mapper;
+        this.orgId = orgId;
+        this.baseUrl = baseUrl;
+        this.token = token;
+    }
+
+    @GetMapping
+    JsonNode get(@PathVariable UUID ticketId) {
+        tickets.get(ticketId);
+        return call(ticketId, null);
+    }
+
+    @PostMapping
+    JsonNode advance(@PathVariable UUID ticketId, @RequestBody AdvanceInput input) {
+        Ticket ticket = tickets.get(ticketId);
+        if (ticket.revision() != input.revision()) throw TicketStorage.conflict(ticket.revision());
+        var routing = ticket.routing();
+        return call(ticketId, new SavedTicket(ticket.revision(), routing.route(), routing.queue(), routing.missingFields()));
+    }
+
+    private JsonNode call(UUID ticketId, SavedTicket ticket) {
+        if (token.isEmpty()) throw new TicketApiErrors.InvestigationUnavailable();
+        var endpoint = baseUrl.resolve("/internal/investigations/" + orgId + "/" + ticketId);
+        var request = HttpRequest.newBuilder(endpoint).timeout(Duration.ofSeconds(8))
+                .header("Authorization", "Bearer " + token);
+        try {
+            if (ticket != null) {
+                request.header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(ticket)));
+            }
+            var response = client.send(request.build(), HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() == 200) {
+                var body = mapper.readTree(response.body());
+                if (body != null && (body.isObject() || (ticket == null && body.isNull()))) return body;
+            } else if (response.statusCode() == 409) {
+                throw switch (mapper.readTree(response.body()).path("detail").asText()) {
+                    case "STANDARD_TICKET" -> new ResponseStatusException(HttpStatus.CONFLICT, "标准工单按标准流程处理。");
+                    case "INVESTIGATION_RUNNING" -> new ResponseStatusException(HttpStatus.CONFLICT, "这张工单的调查正在处理中，请稍后刷新。");
+                    case "STALE_INVESTIGATION_REVISION" -> new ResponseStatusException(HttpStatus.CONFLICT, "调查已处理更新版本，请刷新工单。");
+                    default -> new TicketApiErrors.InvestigationUnavailable();
+                };
+            }
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        } catch (IOException ex) {
+            throw new TicketApiErrors.InvestigationUnavailable();
+        }
+        throw new TicketApiErrors.InvestigationUnavailable();
+    }
+
+    record AdvanceInput(long revision) {}
+    record SavedTicket(long revision, Ticket.Route route, Ticket.Queue queue, List<String> missingFields) {}
+}

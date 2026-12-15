@@ -11,13 +11,17 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.server.ResponseStatusException;
 
-@RestControllerAdvice(assignableTypes = TicketController.class)
+@RestControllerAdvice(assignableTypes = {TicketController.class, TicketInvestigationController.class})
 class TicketApiErrors {
     @ExceptionHandler(ResponseStatusException.class)
     ResponseEntity<ErrorBody> status(ResponseStatusException ex) {
         if (ex instanceof TicketConflict conflict) {
             return ResponseEntity.status(ex.getStatusCode())
                     .body(body(conflict.code, ex.getReason(), Map.of(), conflict.currentRevision));
+        }
+        if (ex instanceof InvestigationUnavailable) {
+            return ResponseEntity.status(ex.getStatusCode())
+                    .body(body("INVESTIGATION_UNAVAILABLE", ex.getReason(), Map.of(), null));
         }
         String code = switch (ex.getStatusCode().value()) {
             case 400 -> "INVALID_FIELDS";
@@ -57,6 +61,12 @@ class TicketApiErrors {
         InvalidField(String field, String reason) {
             super(HttpStatus.BAD_REQUEST, reason);
             this.field = field;
+        }
+    }
+
+    static final class InvestigationUnavailable extends ResponseStatusException {
+        InvestigationUnavailable() {
+            super(HttpStatus.SERVICE_UNAVAILABLE, "调查服务暂不可用，已保存的工单仍可查看。");
         }
     }
 }

@@ -1,0 +1,192 @@
+"""Internal service for the first FR-03 investigation step."""
+
+from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime, timezone
+from hashlib import sha256
+from hmac import compare_digest
+import os
+from typing import Literal, TypedDict
+from uuid import UUID, uuid5
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
+from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
+import psycopg
+from psycopg.conninfo import make_conninfo
+from psycopg.rows import dict_row
+from pydantic import BaseModel, ConfigDict, Field
+
+
+INVESTIGATION_NAMESPACE = UUID("86328a4d-f42b-4455-a043-ea96f151557a")
+
+
+class TicketInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    revision: int = Field(ge=1)
+    route: Literal["STANDARD", "COMPLEX"]
+    queue: Literal["SAFETY_REVIEW", "WARRANTY_REVIEW", "DATA_REVIEW", "INVESTIGATION", "INTAKE", "STANDARD_CHECK"]
+    missingFields: list[str] = Field(max_length=32)
+
+
+class InvestigationState(TypedDict, total=False):
+    ticket: dict
+    status: str
+    assessed_revision: int
+    assessed_at: str
+
+
+def assess(state: InvestigationState) -> dict:
+    ticket = state["ticket"]
+    if ticket["queue"] in ("SAFETY_REVIEW", "WARRANTY_REVIEW", "DATA_REVIEW"):
+        status = "MANUAL_REVIEW"
+    elif ticket["route"] == "STANDARD":
+        status = "STANDARD_FLOW"
+    elif ticket["missingFields"]:
+        status = "WAITING_FOR_INPUT"
+    else:
+        status = "READY_FOR_INVESTIGATION"
+    return {
+        "status": status,
+        "assessed_revision": ticket["revision"],
+        "assessed_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def wait_for_input(state: InvestigationState) -> dict:
+    ticket = state["ticket"]
+    supplied = interrupt({"missingFields": ticket["missingFields"], "ticketRevision": ticket["revision"]})
+    return {"ticket": supplied}
+
+
+def build_workflow(checkpointer):
+    graph = StateGraph(InvestigationState)
+    graph.add_node("assess", assess)
+    graph.add_node("wait_for_input", wait_for_input)
+    graph.add_edge(START, "assess")
+    graph.add_conditional_edges("assess", lambda state: state["status"] == "WAITING_FOR_INPUT",
+                                {True: "wait_for_input", False: END})
+    graph.add_edge("wait_for_input", "assess")
+    return graph.compile(checkpointer=checkpointer)
+
+
+def is_paused(snapshot) -> bool:
+    return any(task.interrupts for task in snapshot.tasks)
+
+
+class InvestigationService:
+    def __init__(self, dsn: str):
+        self.dsn = make_conninfo(dsn, connect_timeout=3)
+
+    def setup(self):
+        # The checkpointer uses CREATE INDEX CONCURRENTLY, so the migration lock
+        # must not hold an open transaction while the other connection creates indexes.
+        with psycopg.connect(self.dsn, autocommit=True) as connection:
+            connection.execute("SELECT pg_advisory_lock(%s)",
+                               (lock_key("aftercare-investigation-checkpointer-migration"),))
+            with self.open_saver() as saver:
+                saver.setup()
+
+    @contextmanager
+    def open_saver(self):
+        with psycopg.connect(self.dsn, autocommit=True, prepare_threshold=0, row_factory=dict_row) as connection:
+            yield PostgresSaver(connection, serde=JsonPlusSerializer(allowed_msgpack_modules=[]))
+
+    @staticmethod
+    def config(org_id: UUID, ticket_id: UUID) -> dict:
+        investigation_id = str(uuid5(INVESTIGATION_NAMESPACE, f"{org_id}:{ticket_id}"))
+        return {"configurable": {"thread_id": investigation_id}}
+
+    @staticmethod
+    def public_state(config, snapshot, ticket_id):
+        ticket = snapshot.values.get("ticket")
+        if ticket is None:
+            return None
+        running = snapshot.next and not is_paused(snapshot)
+        return {
+            "investigationId": config["configurable"]["thread_id"],
+            "ticketId": str(ticket_id),
+            "ticketRevision": ticket["revision"],
+            "queue": ticket["queue"],
+            "missingFields": ticket["missingFields"],
+            "status": "IN_PROGRESS" if running else snapshot.values["status"],
+            "assessedAt": None if running else snapshot.values["assessed_at"],
+        }
+
+    def read(self, org_id: UUID, ticket_id: UUID):
+        config = self.config(org_id, ticket_id)
+        with self.open_saver() as saver:
+            snapshot = build_workflow(saver).get_state(config)
+            return self.public_state(config, snapshot, ticket_id)
+
+    def advance(self, org_id: UUID, ticket_id: UUID, supplied: TicketInput):
+        config = self.config(org_id, ticket_id)
+        key = lock_key(config["configurable"]["thread_id"])
+        with psycopg.connect(self.dsn) as connection:
+            acquired, = connection.execute("SELECT pg_try_advisory_xact_lock(%s)", (key,)).fetchone()
+            if not acquired:
+                raise HTTPException(409, detail="INVESTIGATION_RUNNING")
+            with self.open_saver() as saver:
+                graph = build_workflow(saver)
+                snapshot = graph.get_state(config)
+                saved = snapshot.values.get("ticket")
+                if saved is None and supplied.route == "STANDARD" and not snapshot.next:
+                    raise HTTPException(409, detail="STANDARD_TICKET")
+                if saved and supplied.revision < saved["revision"]:
+                    raise HTTPException(409, detail="STALE_INVESTIGATION_REVISION")
+                # A process can stop between saving a step and entering its next node.
+                if snapshot.next and not is_paused(snapshot):
+                    graph.invoke(None, config)
+                    snapshot = graph.get_state(config)
+                    saved = snapshot.values.get("ticket")
+                if saved is None or supplied.revision > saved["revision"]:
+                    payload = supplied.model_dump()
+                    step = Command(resume=payload) if is_paused(snapshot) else {"ticket": payload}
+                    graph.invoke(step, config)
+                    snapshot = graph.get_state(config)
+                return self.public_state(config, snapshot, ticket_id)
+
+
+def lock_key(name: str) -> int:
+    return int.from_bytes(sha256(name.encode()).digest()[:8], signed=True)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    token = os.environ["AFTERCARE_INVESTIGATION_TOKEN"]
+    if len(token) < 32 or not token.isascii() or any(char.isspace() for char in token):
+        raise RuntimeError("Configure a private investigation token of at least 32 ASCII characters")
+    service = InvestigationService(os.environ["AFTERCARE_INVESTIGATION_DSN"])
+    service.setup()
+    app.state.token = "Bearer " + token
+    app.state.investigations = service
+    yield
+
+
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.exception_handler(psycopg.Error)
+def database_unavailable(_request: Request, _exc: psycopg.Error):
+    return JSONResponse(status_code=503, content={"detail": "CHECKPOINT_UNAVAILABLE"})
+
+
+def authorize(request: Request, authorization: str = Header(default=""), origin: str | None = Header(default=None)):
+    if origin is not None:
+        raise HTTPException(403, detail="INTERNAL_REQUEST_REQUIRED")
+    if not compare_digest(authorization.encode(), request.app.state.token.encode()):
+        raise HTTPException(401, detail="INVALID_SERVICE_TOKEN")
+    return request.app.state.investigations
+
+
+@app.get("/internal/investigations/{org_id}/{ticket_id}")
+def read_investigation(org_id: UUID, ticket_id: UUID, service: InvestigationService = Depends(authorize)):
+    return service.read(org_id, ticket_id)
+
+
+@app.post("/internal/investigations/{org_id}/{ticket_id}")
+def advance_investigation(org_id: UUID, ticket_id: UUID, ticket: TicketInput,
+                          service: InvestigationService = Depends(authorize)):
+    return service.advance(org_id, ticket_id, ticket)

@@ -500,6 +500,19 @@ class TicketControllerTest {
         return mapper.readTree(response).at("/evidence/evidenceId").asText();
     }
 
+    @Test
+    void investigationChecksTicketAndRevisionBeforeCallingTheSidecar() throws Exception {
+        String id = create(Map.of("symptom", "打印中途停止")).get("id").asText();
+        mvc.perform(post("/api/tickets/" + id + "/investigation")
+                        .contentType("application/json").content("{\"revision\":2}"))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("REVISION_CONFLICT"));
+        mvc.perform(post("/api/tickets/" + id + "/investigation")
+                        .contentType("application/json").content("{\"revision\":1}"))
+                .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.code").value("INVESTIGATION_UNAVAILABLE"));
+        mvc.perform(get("/api/tickets/" + java.util.UUID.randomUUID() + "/investigation"))
+                .andExpect(status().isNotFound());
+    }
+
     private JsonNode create(Map<String, Object> details) throws Exception {
         String body = mvc.perform(post("/api/tickets").contentType("application/json")
                         .content(mapper.writeValueAsString(details)))
