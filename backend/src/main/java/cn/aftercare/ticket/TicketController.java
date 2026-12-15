@@ -3,6 +3,7 @@ package cn.aftercare.ticket;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.List;
 import java.util.UUID;
+import java.time.LocalDate;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
@@ -14,11 +15,14 @@ class TicketController {
     private final TicketStore store;
     private final ObjectMapper mapper;
     private final OrderEvidenceService orderEvidence;
+    private final WarrantyEvidenceService warrantyEvidence;
 
-    TicketController(TicketStore store, ObjectMapper mapper, OrderEvidenceService orderEvidence) {
+    TicketController(TicketStore store, ObjectMapper mapper, OrderEvidenceService orderEvidence,
+                     WarrantyEvidenceService warrantyEvidence) {
         this.store = store;
         this.mapper = mapper;
         this.orderEvidence = orderEvidence;
+        this.warrantyEvidence = warrantyEvidence;
     }
 
     @GetMapping(params = {"!route", "!intakeStatus", "!queue", "!cursor", "!limit"})
@@ -63,6 +67,24 @@ class TicketController {
     }
 
     record OrderLookup(long revision) {}
+
+    @PostMapping("/{id}/warranty-checks")
+    @ResponseStatus(HttpStatus.CREATED)
+    WarrantyCheck checkWarranty(@PathVariable UUID id, @RequestBody WarrantyInput input) {
+        return warrantyEvidence.check(id, input.revision(), input.orderEvidenceId(), input.reportedOn());
+    }
+
+    @GetMapping("/{id}/warranty-checks")
+    List<WarrantyCheck> warrantyChecks(@PathVariable UUID id) {
+        return warrantyEvidence.list(id);
+    }
+
+    @GetMapping("/{id}/warranty-evidence/{evidenceId}")
+    WarrantyCheck warrantyEvidence(@PathVariable UUID id, @PathVariable UUID evidenceId) {
+        return warrantyEvidence.get(id, evidenceId);
+    }
+
+    record WarrantyInput(long revision, UUID orderEvidenceId, LocalDate reportedOn) {}
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)

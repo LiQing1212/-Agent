@@ -134,6 +134,23 @@ class PostgresTicketStorageTest {
         assertThat(storage.orderQueries(ticket.id(), 30)).hasSize(1);
     }
 
+    @Test
+    void warrantySnapshotSurvivesStorageReopeningAndStaysScopedToOrganization() throws Exception {
+        var storage = new PostgresTicketStorage(mapper, URL, USER, PASSWORD, org, true, "");
+        var tickets = new TicketStore(storage, new TicketRouting(false), new TicketDirectory(false), org);
+        var order = new OrderEvidenceService(tickets, storage, true, "127.0.0.1");
+        var warranty = new WarrantyEvidenceService(tickets, storage, true);
+        var ticket = tickets.create(mapper.convertValue(Map.of("orderNumber", "DEMO-ORD-001",
+                "invoiceNumber", "DEMO-INV-001"), Ticket.Details.class), null);
+        UUID ref = order.lookup(ticket.id(), 1).evidence().evidenceId();
+        var result = warranty.check(ticket.id(), 1, ref, java.time.LocalDate.of(2026, 12, 14));
+        assertThat(result.decision()).isEqualTo(WarrantyCheck.Decision.COVERED);
+        var reopened = new PostgresTicketStorage(mapper, URL, USER, PASSWORD, org, true, "");
+        assertThat(reopened.findWarrantyEvidence(ticket.id(), result.evidenceId())).isEqualTo(result);
+        var foreign = new PostgresTicketStorage(mapper, URL, USER, PASSWORD, UUID.randomUUID(), true, "");
+        assertThat(foreign.findWarrantyEvidence(ticket.id(), result.evidenceId())).isNull();
+    }
+
     private Ticket.Details details(String symptom) {
         return mapper.convertValue(Map.of("symptom", symptom), Ticket.Details.class);
     }

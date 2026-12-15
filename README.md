@@ -1,6 +1,6 @@
 # 企业售后异常智能协同 Agent 平台
 
-当前版本提供 FR-01「工单与分流」与 FR-02「订单证据查询」。这是根据售后需求独立开发的项目，架构参考 [AegisOps](https://github.com/emma-sue/AegisOps) 的业务服务与工作台分工。订单查询、MCP 配置、演示数据与表结构见 [FR-02 实现说明](docs/fr02-order-evidence.md)。
+当前版本提供 FR-01「工单与分流」以及 FR-02 的订单证据查询和保修证据校验。这是根据售后需求独立开发的项目，架构参考 [AegisOps](https://github.com/emma-sue/AegisOps) 的业务服务与工作台分工。演示数据、MCP 配置和表结构见 [订单证据说明](docs/fr02-order-evidence.md) 与 [保修证据说明](docs/fr02-warranty-evidence.md)。
 
 ## 本地运行
 

@@ -25,6 +25,12 @@ interface TicketStorage {
 
     OrderQuery findOrderEvidence(UUID ticketId, UUID evidenceId);
 
+    void saveWarrantyCheck(WarrantyCheck check);
+
+    List<WarrantyCheck> warrantyChecks(UUID ticketId, int limit);
+
+    WarrantyCheck findWarrantyEvidence(UUID ticketId, UUID evidenceId);
+
     static ResponseStatusException conflict() {
         return conflict(null);
     }

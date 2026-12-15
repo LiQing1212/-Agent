@@ -23,9 +23,12 @@ import org.springframework.web.server.ResponseStatusException;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.time.DateTimeException;
+import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.BiFunction;
 
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnProperty(name = "aftercare.evidence.mcp.enabled", havingValue = "true")
@@ -38,7 +41,8 @@ class OrderEvidenceMcp {
 
     @Bean(destroyMethod = "close")
     McpStatelessSyncServer orderMcpServer(HttpServletStatelessServerTransport transport, OrderEvidenceService service,
-                                         ObjectMapper mapper, @Value("${aftercare.evidence.mcp.ticket-id}") UUID scopedTicket) {
+                                         WarrantyEvidenceService warranty, ObjectMapper mapper,
+                                         @Value("${aftercare.evidence.mcp.ticket-id}") UUID scopedTicket) {
         if (scopedTicket == null) throw new IllegalArgumentException("Configure the ticket UUID granted to the MCP tool.");
         var schema = new McpSchema.JsonSchema("object", Map.of(
                 "ticketId", Map.of("type", "string", "format", "uuid"),
@@ -46,27 +50,46 @@ class OrderEvidenceMcp {
                 List.of("ticketId", "revision"), false, null, null);
         var tool = McpSchema.Tool.builder().name("lookup_order").inputSchema(schema)
                 .description("Look up the saved order identifiers of the authorized ticket and record evidence.").build();
+        var warrantySchema = new McpSchema.JsonSchema("object", Map.of(
+                "ticketId", Map.of("type", "string", "format", "uuid"),
+                "revision", Map.of("type", "integer", "minimum", 1),
+                "orderEvidenceId", Map.of("type", "string", "format", "uuid"),
+                "reportedOn", Map.of("type", "string", "format", "date")),
+                List.of("ticketId", "revision", "reportedOn"), false, null, null);
+        var warrantyTool = McpSchema.Tool.builder().name("check_warranty").inputSchema(warrantySchema)
+                .description("Evaluate the demo warranty using confirmed order evidence in the authorized ticket.").build();
         return McpServer.sync(transport).serverInfo("aftercare-order-evidence", "0.1.0")
-                .toolCall(tool, (context, request) -> {
-                    UUID ticketId;
-                    long revision;
-                    try {
-                        var arguments = request.arguments();
-                        ticketId = UUID.fromString((String) arguments.get("ticketId"));
-                        revision = new java.math.BigDecimal(arguments.get("revision").toString()).longValueExact();
-                        if (revision < 1) return result("Invalid ticket version.", true);
-                    } catch (RuntimeException ex) {
-                        return result("Invalid ticket ID or version.", true);
-                    }
-                    if (!scopedTicket.equals(ticketId)) return result("Ticket is outside the authorized scope.", true);
-                    try {
-                        return result(mapper.writeValueAsString(service.lookup(ticketId, revision)), false);
-                    } catch (ResponseStatusException ex) {
-                        return result(ex.getReason(), true);
-                    } catch (JsonProcessingException ex) {
-                        return result("Could not serialize order evidence.", true);
-                    }
-                }).build();
+                .toolCall(tool, (context, request) -> call(request, scopedTicket, mapper, service::lookup))
+                .toolCall(warrantyTool, (context, request) -> call(request, scopedTicket, mapper, (id, revision) -> {
+                    var arguments = request.arguments();
+                    String ref = (String) arguments.get("orderEvidenceId");
+                    return warranty.check(id, revision, ref == null ? null : UUID.fromString(ref),
+                            LocalDate.parse((String) arguments.get("reportedOn")));
+                })).build();
+    }
+
+    private static McpSchema.CallToolResult call(McpSchema.CallToolRequest request, UUID scopedTicket,
+                                                 ObjectMapper mapper, BiFunction<UUID, Long, ?> handler) {
+        UUID ticketId;
+        long revision;
+        try {
+            var arguments = request.arguments();
+            ticketId = UUID.fromString((String) arguments.get("ticketId"));
+            revision = new java.math.BigDecimal(arguments.get("revision").toString()).longValueExact();
+            if (revision < 1) return result("Invalid ticket version.", true);
+        } catch (RuntimeException ex) {
+            return result("Invalid ticket ID or version.", true);
+        }
+        if (!scopedTicket.equals(ticketId)) return result("Ticket is outside the authorized scope.", true);
+        try {
+            return result(mapper.writeValueAsString(handler.apply(ticketId, revision)), false);
+        } catch (ResponseStatusException ex) {
+            return result(ex.getReason(), true);
+        } catch (IllegalArgumentException | DateTimeException ex) {
+            return result("Invalid tool arguments.", true);
+        } catch (JsonProcessingException ex) {
+            return result("Could not serialize evidence.", true);
+        }
     }
 
     private static McpSchema.CallToolResult result(String text, boolean error) {

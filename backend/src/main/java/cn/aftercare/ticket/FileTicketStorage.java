@@ -26,6 +26,7 @@ class FileTicketStorage implements TicketStorage {
     private Map<UUID, List<TicketRevision>> history;
     private Map<String, TicketSubmission.Saved> submissions;
     private Map<UUID, List<OrderQuery>> orderEvidence;
+    private Map<UUID, List<WarrantyCheck>> warrantyEvidence;
 
     FileTicketStorage(ObjectMapper mapper, @Value("${aftercare.ticket-file}") String file) throws IOException {
         this.mapper = mapper;
@@ -34,10 +35,11 @@ class FileTicketStorage implements TicketStorage {
         this.history = stored.history();
         this.submissions = stored.submissions();
         this.orderEvidence = stored.orderEvidence();
+        this.warrantyEvidence = stored.warrantyEvidence();
     }
 
     static FileFormat readFormat(ObjectMapper mapper, Path path) throws IOException {
-        if (Files.notExists(path)) return new FileFormat(1, Map.of(), Map.of(), Map.of());
+        if (Files.notExists(path)) return new FileFormat(1, Map.of(), Map.of(), Map.of(), Map.of());
         JsonNode root = mapper.readTree(path.toFile());
         if (root.has("schemaVersion")) {
             if (root.path("schemaVersion").asInt() != 1) throw new IOException("Unsupported ticket file version");
@@ -49,7 +51,7 @@ class FileTicketStorage implements TicketStorage {
             snapshots.put(ticket.id(), List.of(new TicketRevision(ticket, TicketRevision.Source.LEGACY_IMPORT,
                     ticket.updatedAt())));
         }
-        return new FileFormat(1, snapshots, Map.of(), Map.of());
+        return new FileFormat(1, snapshots, Map.of(), Map.of(), Map.of());
     }
 
     @Override
@@ -100,7 +102,7 @@ class FileTicketStorage implements TicketStorage {
         var nextSubmissions = new HashMap<>(submissions);
         if (submission != null) nextSubmissions.put(submission.storageKey(),
                 new TicketSubmission.Saved(submission.fingerprint(), snapshot.ticket()));
-        persist(new FileFormat(1, next, nextSubmissions, orderEvidence));
+        persist(new FileFormat(1, next, nextSubmissions, orderEvidence, warrantyEvidence));
         history = next;
         submissions = nextSubmissions;
         return snapshot.ticket();
@@ -112,7 +114,7 @@ class FileTicketStorage implements TicketStorage {
         var attempts = new ArrayList<>(next.getOrDefault(query.ticketId(), List.of()));
         attempts.add(query);
         next.put(query.ticketId(), List.copyOf(attempts));
-        persist(new FileFormat(1, history, submissions, next));
+        persist(new FileFormat(1, history, submissions, next, warrantyEvidence));
         orderEvidence = next;
     }
 
@@ -128,6 +130,29 @@ class FileTicketStorage implements TicketStorage {
         return orderEvidence.getOrDefault(ticketId, List.of()).stream()
                 .filter(item -> item.evidence() != null && item.evidence().evidenceId().equals(evidenceId))
                 .findFirst().orElse(null);
+    }
+
+    @Override
+    public synchronized void saveWarrantyCheck(WarrantyCheck check) {
+        var next = new HashMap<>(warrantyEvidence);
+        var checks = new ArrayList<>(next.getOrDefault(check.ticketId(), List.of()));
+        checks.add(check);
+        next.put(check.ticketId(), List.copyOf(checks));
+        persist(new FileFormat(1, history, submissions, orderEvidence, next));
+        warrantyEvidence = next;
+    }
+
+    @Override
+    public synchronized List<WarrantyCheck> warrantyChecks(UUID ticketId, int limit) {
+        return warrantyEvidence.getOrDefault(ticketId, List.of()).stream()
+                .sorted(Comparator.comparing(WarrantyCheck::checkedAt).thenComparing(WarrantyCheck::checkId).reversed())
+                .limit(limit).toList();
+    }
+
+    @Override
+    public synchronized WarrantyCheck findWarrantyEvidence(UUID ticketId, UUID evidenceId) {
+        return warrantyEvidence.getOrDefault(ticketId, List.of()).stream()
+                .filter(item -> evidenceId.equals(item.evidenceId())).findFirst().orElse(null);
     }
 
     private void persist(FileFormat format) {
@@ -146,10 +171,12 @@ class FileTicketStorage implements TicketStorage {
     }
 
     record FileFormat(int schemaVersion, Map<UUID, List<TicketRevision>> history,
-                      Map<String, TicketSubmission.Saved> submissions, Map<UUID, List<OrderQuery>> orderEvidence) {
+                      Map<String, TicketSubmission.Saved> submissions, Map<UUID, List<OrderQuery>> orderEvidence,
+                      Map<UUID, List<WarrantyCheck>> warrantyEvidence) {
         FileFormat {
             submissions = submissions == null ? Map.of() : submissions;
             orderEvidence = orderEvidence == null ? Map.of() : orderEvidence;
+            warrantyEvidence = warrantyEvidence == null ? Map.of() : warrantyEvidence;
         }
     }
 }

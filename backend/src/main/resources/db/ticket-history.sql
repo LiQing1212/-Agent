@@ -58,3 +58,28 @@ CREATE TABLE IF NOT EXISTS aftercare_order_evidence (
     UNIQUE (org_id, query_id),
     FOREIGN KEY (org_id, query_id) REFERENCES aftercare_order_query (org_id, query_id)
 );
+
+CREATE TABLE IF NOT EXISTS aftercare_warranty_check (
+    org_id uuid NOT NULL,
+    check_id uuid NOT NULL,
+    evidence_id uuid,
+    ticket_id uuid NOT NULL,
+    ticket_revision bigint NOT NULL,
+    order_evidence_id uuid,
+    source_system text NOT NULL,
+    checked_at timestamptz NOT NULL,
+    reported_on date NOT NULL,
+    decision text NOT NULL CHECK (decision IN ('COVERED', 'NOT_COVERED', 'NEEDS_REVIEW')),
+    snapshot jsonb NOT NULL,
+    PRIMARY KEY (org_id, check_id),
+    UNIQUE (org_id, evidence_id),
+    CHECK ((decision = 'NEEDS_REVIEW' AND evidence_id IS NULL)
+        OR (decision IN ('COVERED', 'NOT_COVERED') AND evidence_id IS NOT NULL AND order_evidence_id IS NOT NULL)),
+    FOREIGN KEY (org_id, ticket_id, ticket_revision)
+        REFERENCES aftercare_ticket_revision (org_id, ticket_id, revision),
+    FOREIGN KEY (org_id, order_evidence_id)
+        REFERENCES aftercare_order_evidence (org_id, evidence_id)
+);
+
+CREATE INDEX IF NOT EXISTS aftercare_warranty_check_recent_idx
+    ON aftercare_warranty_check (org_id, ticket_id, checked_at DESC, check_id DESC);

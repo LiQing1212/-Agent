@@ -77,6 +77,9 @@ class PostgresTicketStorage implements TicketStorage {
                 for (OrderQuery attempt : source.orderEvidence().getOrDefault(ticketId, List.of())) {
                     insertOrderQuery(connection, attempt);
                 }
+                for (WarrantyCheck check : source.warrantyEvidence().getOrDefault(ticketId, List.of())) {
+                    insertWarrantyCheck(connection, check);
+                }
             }
         }
     }
@@ -340,5 +343,51 @@ class PostgresTicketStorage implements TicketStorage {
     public OrderQuery findOrderEvidence(UUID ticketId, UUID evidenceId) {
         return query(ORDER_QUERY_SELECT + " AND e.evidence_id = ?", OrderQuery.class, ticketId, evidenceId)
                 .stream().findFirst().orElse(null);
+    }
+
+    @Override
+    public void saveWarrantyCheck(WarrantyCheck check) {
+        try (var connection = connect()) {
+            insertWarrantyCheck(connection, check);
+        } catch (SQLException | IOException ex) {
+            throw TicketStorage.unavailable(ex);
+        }
+    }
+
+    private void insertWarrantyCheck(Connection connection, WarrantyCheck check) throws SQLException, IOException {
+        try (var statement = connection.prepareStatement("""
+                INSERT INTO aftercare_warranty_check
+                    (org_id, check_id, evidence_id, ticket_id, ticket_revision, order_evidence_id,
+                     source_system, checked_at, reported_on, decision, snapshot)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb)
+                """)) {
+            statement.setObject(1, orgId);
+            statement.setObject(2, check.checkId());
+            statement.setObject(3, check.evidenceId());
+            statement.setObject(4, check.ticketId());
+            statement.setLong(5, check.ticketRevision());
+            statement.setObject(6, check.orderEvidenceId());
+            statement.setString(7, check.sourceSystem());
+            statement.setObject(8, check.checkedAt().atOffset(ZoneOffset.UTC));
+            statement.setObject(9, check.reportedOn());
+            statement.setString(10, check.decision().name());
+            statement.setString(11, mapper.writeValueAsString(check));
+            statement.executeUpdate();
+        }
+    }
+
+    @Override
+    public List<WarrantyCheck> warrantyChecks(UUID ticketId, int limit) {
+        return query("""
+                SELECT snapshot FROM aftercare_warranty_check WHERE org_id = ? AND ticket_id = ?
+                ORDER BY checked_at DESC, check_id DESC LIMIT ?
+                """, WarrantyCheck.class, ticketId, limit);
+    }
+
+    @Override
+    public WarrantyCheck findWarrantyEvidence(UUID ticketId, UUID evidenceId) {
+        return query("""
+                SELECT snapshot FROM aftercare_warranty_check WHERE org_id = ? AND ticket_id = ? AND evidence_id = ?
+                """, WarrantyCheck.class, ticketId, evidenceId).stream().findFirst().orElse(null);
     }
 }

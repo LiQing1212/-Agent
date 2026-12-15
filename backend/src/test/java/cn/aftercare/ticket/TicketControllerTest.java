@@ -362,6 +362,80 @@ class TicketControllerTest {
                 .andExpect(status().isNotFound());
     }
 
+    @Test
+    void warrantyRecordsCoveredAndExpiredWithTheSameVersionedPolicy() throws Exception {
+        String ticket = create(Map.of("orderNumber", "DEMO-ORD-001", "serialNumber", "DEMO-41",
+                "invoiceNumber", "DEMO-INV-001")).get("id").asText();
+        String orderEvidence = warrantyOrderEvidence(ticket, 1);
+        String covered = mvc.perform(post("/api/tickets/" + ticket + "/warranty-checks")
+                        .contentType("application/json").content(warrantyBody(1, orderEvidence, "2027-03-11")))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.decision").value("COVERED"))
+                .andExpect(jsonPath("$.terms.policyVersion").value("1"))
+                .andExpect(jsonPath("$.terms.expiresOnExclusive").value("2027-03-12"))
+                .andReturn().getResponse().getContentAsString();
+        String proof = mapper.readTree(covered).get("evidenceId").asText();
+        mvc.perform(post("/api/tickets/" + ticket + "/warranty-checks")
+                        .contentType("application/json").content(warrantyBody(1, orderEvidence, "2027-03-12")))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.decision").value("NOT_COVERED"))
+                .andExpect(jsonPath("$.terms.entitlementRef").value("DEMO-WR-001"));
+        mvc.perform(get("/api/tickets/" + ticket + "/warranty-evidence/" + proof))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.decision").value("COVERED"))
+                .andExpect(jsonPath("$.orderEvidenceId").value(orderEvidence));
+        mvc.perform(get("/api/tickets/" + ticket + "/warranty-checks")).andExpect(jsonPath("$.length()").value(2));
+    }
+
+    @Test
+    void warrantyDoesNotTreatMissingOrMismatchedInvoicesAsDenial() throws Exception {
+        for (var example : Map.of("", "INVOICE_REQUIRED", "DEMO-INV-WRONG", "INVOICE_MISMATCH").entrySet()) {
+            String ticket = create(Map.of("orderNumber", "DEMO-ORD-001", "invoiceNumber", example.getKey()))
+                    .get("id").asText();
+            String orderEvidence = warrantyOrderEvidence(ticket, 1);
+            mvc.perform(post("/api/tickets/" + ticket + "/warranty-checks")
+                            .contentType("application/json").content(warrantyBody(1, orderEvidence, "2026-12-14")))
+                    .andExpect(status().isCreated()).andExpect(jsonPath("$.decision").value("NEEDS_REVIEW"))
+                    .andExpect(jsonPath("$.reasonCode").value(example.getValue()))
+                    .andExpect(jsonPath("$.evidenceId").doesNotExist());
+        }
+        String ticket = create(Map.of("orderNumber", "DEMO-ORD-002", "invoiceNumber", "DEMO-INV-002"))
+                .get("id").asText();
+        String orderEvidence = warrantyOrderEvidence(ticket, 1);
+        mvc.perform(post("/api/tickets/" + ticket + "/warranty-checks")
+                        .contentType("application/json").content(warrantyBody(1, orderEvidence, "2026-12-14")))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.reasonCode").value("NO_APPLICABLE_POLICY"));
+        mvc.perform(post("/api/tickets/" + ticket + "/warranty-checks")
+                        .contentType("application/json").content("{\"revision\":1,\"reportedOn\":\"2026-12-14\"}"))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.reasonCode").value("ORDER_EVIDENCE_REQUIRED"));
+    }
+
+    @Test
+    void warrantyRejectsOtherTicketsAndOldOrderEvidence() throws Exception {
+        String ticket = create(Map.of("orderNumber", "DEMO-ORD-001", "invoiceNumber", "DEMO-INV-001"))
+                .get("id").asText();
+        String orderEvidence = warrantyOrderEvidence(ticket, 1);
+        String other = create(Map.of("orderNumber", "DEMO-ORD-001")).get("id").asText();
+        mvc.perform(post("/api/tickets/" + other + "/warranty-checks")
+                        .contentType("application/json").content(warrantyBody(1, orderEvidence, "2026-12-14")))
+                .andExpect(status().isNotFound());
+        mvc.perform(put("/api/tickets/" + ticket).contentType("application/json")
+                        .content("{\"revision\":1,\"details\":{\"orderNumber\":\"DEMO-ORD-001\",\"invoiceNumber\":\"DEMO-INV-001\"}}"))
+                .andExpect(status().isOk());
+        mvc.perform(post("/api/tickets/" + ticket + "/warranty-checks")
+                        .contentType("application/json").content(warrantyBody(2, orderEvidence, "2026-12-14")))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("ORDER_EVIDENCE_STALE"));
+        mvc.perform(get("/api/tickets/" + ticket + "/warranty-checks")).andExpect(jsonPath("$.length()").value(0));
+    }
+
+    private String warrantyBody(long revision, String orderEvidence, String date) throws Exception {
+        return mapper.writeValueAsString(Map.of("revision", revision, "orderEvidenceId", orderEvidence, "reportedOn", date));
+    }
+
+    private String warrantyOrderEvidence(String id, long revision) throws Exception {
+        String response = mvc.perform(post("/api/tickets/" + id + "/order-queries")
+                        .contentType("application/json").content(mapper.writeValueAsString(Map.of("revision", revision))))
+                .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString();
+        return mapper.readTree(response).at("/evidence/evidenceId").asText();
+    }
+
     private JsonNode create(Map<String, Object> details) throws Exception {
         String body = mvc.perform(post("/api/tickets").contentType("application/json")
                         .content(mapper.writeValueAsString(details)))
