@@ -22,11 +22,13 @@ import java.util.UUID;
 class TicketStore {
     private final ObjectMapper mapper;
     private final Path file;
+    private final TicketRouting routing;
     private Map<UUID, Ticket> tickets;
 
-    TicketStore(ObjectMapper mapper, @Value("${aftercare.ticket-file}") String file) throws IOException {
+    TicketStore(ObjectMapper mapper, @Value("${aftercare.ticket-file}") String file, TicketRouting routing) throws IOException {
         this.mapper = mapper;
         this.file = Path.of(file).toAbsolutePath().normalize();
+        this.routing = routing;
         tickets = Files.notExists(this.file) ? Map.of()
                 : mapper.readValue(this.file.toFile(), new TypeReference<Map<UUID, Ticket>>() {});
     }
@@ -45,7 +47,7 @@ class TicketStore {
     }
 
     synchronized Ticket create(Ticket.Details details) {
-        return save(new Ticket(UUID.randomUUID(), 1, details, TicketRouting.classify(details), Instant.now()));
+        return save(new Ticket(UUID.randomUUID(), 1, details, routing.classify(details), Instant.now()));
     }
 
     synchronized Ticket replace(UUID id, long expectedRevision, Ticket.Details details) {
@@ -53,7 +55,10 @@ class TicketStore {
         if (current.revision() != expectedRevision) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "工单已更新，请重新打开后再编辑。");
         }
-        return save(new Ticket(id, current.revision() + 1, details, TicketRouting.classify(details), Instant.now()));
+        if (current.details().reportedSafety() == Ticket.ReportedSafety.RISK_REPORTED) {
+            details = details.retainReportedRisk();
+        }
+        return save(new Ticket(id, current.revision() + 1, details, routing.classify(details), Instant.now()));
     }
 
     private Ticket save(Ticket ticket) {

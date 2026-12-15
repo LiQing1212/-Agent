@@ -49,7 +49,10 @@ class TicketController {
                 field(details.alarmCode(), 100, "报警码"),
                 field(details.priorChecks(), 4000, "已尝试操作"),
                 details.faultType() == null ? Ticket.FaultType.UNKNOWN : details.faultType(),
-                details.multipleCauses(), details.conflictingEvidence(), details.warrantyDispute());
+                details.multipleCauses(), details.conflictingEvidence(), details.warrantyDispute(),
+                details.printStage(), details.plateType(), field(details.material(), 100, "耗材"),
+                details.alarmState(), details.reportedSafety(), field(details.invoiceNumber(), 100, "原始发票号"),
+                details.standardCheckRepeated());
     }
 
     private static String field(String value, int maxLength, String label) {
