@@ -69,9 +69,14 @@ class PostgresTicketStorage implements TicketStorage {
 
     private void importFile(Connection connection, Path path) throws IOException, SQLException {
         if (!Files.isRegularFile(path)) throw new IOException("Ticket import file does not exist");
-        for (var history : FileTicketStorage.read(mapper, path).values()) {
+        var source = FileTicketStorage.readFormat(mapper, path);
+        for (var history : source.history().values()) {
             if (insertCurrent(connection, history.getLast().ticket(), true) == 1) {
                 for (TicketRevision snapshot : history) insertRevision(connection, snapshot);
+                UUID ticketId = history.getLast().ticket().id();
+                for (OrderQuery attempt : source.orderEvidence().getOrDefault(ticketId, List.of())) {
+                    insertOrderQuery(connection, attempt);
+                }
             }
         }
     }
@@ -268,5 +273,72 @@ class PostgresTicketStorage implements TicketStorage {
         } catch (SQLException ex) {
             failure.addSuppressed(ex);
         }
+    }
+
+    @Override
+    public void saveOrderQuery(OrderQuery query) {
+        try (var connection = connect()) {
+            connection.setAutoCommit(false);
+            try {
+                insertOrderQuery(connection, query);
+                connection.commit();
+            } catch (SQLException | IOException | RuntimeException ex) {
+                rollback(connection, ex);
+                throw ex;
+            }
+        } catch (SQLException | IOException ex) {
+            throw TicketStorage.unavailable(ex);
+        }
+    }
+
+    private void insertOrderQuery(Connection connection, OrderQuery value) throws SQLException, IOException {
+        var snapshot = mapper.valueToTree(value);
+        ((com.fasterxml.jackson.databind.node.ObjectNode) snapshot).remove("evidence");
+        try (var statement = connection.prepareStatement("""
+                INSERT INTO aftercare_order_query (org_id, query_id, ticket_id, ticket_revision, source_system,
+                    queried_at, status, snapshot) VALUES (?, ?, ?, ?, ?, ?, ?, ?::jsonb)
+                """)) {
+            statement.setObject(1, orgId);
+            statement.setObject(2, value.queryId());
+            statement.setObject(3, value.ticketId());
+            statement.setLong(4, value.ticketRevision());
+            statement.setString(5, value.sourceSystem());
+            statement.setObject(6, value.queriedAt().atOffset(ZoneOffset.UTC));
+            statement.setString(7, value.status().name());
+            statement.setString(8, mapper.writeValueAsString(snapshot));
+            statement.executeUpdate();
+        }
+        if (value.evidence() != null) {
+            try (var statement = connection.prepareStatement("""
+                    INSERT INTO aftercare_order_evidence (org_id, evidence_id, query_id, source_record_ref, snapshot)
+                    VALUES (?, ?, ?, ?, ?::jsonb)
+                    """)) {
+                statement.setObject(1, orgId);
+                statement.setObject(2, value.evidence().evidenceId());
+                statement.setObject(3, value.queryId());
+                statement.setString(4, value.evidence().sourceRecordRef());
+                statement.setString(5, mapper.writeValueAsString(value.evidence()));
+                statement.executeUpdate();
+            }
+        }
+    }
+
+    private static final String ORDER_QUERY_SELECT = """
+            SELECT q.snapshot || jsonb_build_object('evidence', e.snapshot)
+            FROM aftercare_order_query q LEFT JOIN aftercare_order_evidence e
+              ON q.org_id = e.org_id AND q.query_id = e.query_id
+            WHERE q.org_id = ? AND q.ticket_id = ?
+            """;
+
+    @Override
+    public List<OrderQuery> orderQueries(UUID ticketId, int limit) {
+        return query(ORDER_QUERY_SELECT + " ORDER BY q.queried_at DESC, q.query_id DESC LIMIT ?",
+                OrderQuery.class, ticketId, limit);
+    }
+
+    @Override
+    public OrderQuery findOrderEvidence(UUID ticketId, UUID evidenceId) {
+        return query(ORDER_QUERY_SELECT + " AND e.evidence_id = ?", OrderQuery.class, ticketId, evidenceId)
+                .stream().findFirst().orElse(null);
     }
 }

@@ -37,6 +37,7 @@ class TicketControllerTest {
         registry.add("aftercare.ticket-file", () -> directory.resolve("tickets.json").toString());
         registry.add("aftercare.routing.demo-sop-enabled", () -> "true");
         registry.add("aftercare.verification.demo-enabled", () -> "true");
+        registry.add("aftercare.evidence.demo-enabled", () -> "true");
     }
 
     @Test
@@ -295,6 +296,56 @@ class TicketControllerTest {
 
     private TicketStore reopen(Path path) throws Exception {
         return new TicketStore(new FileTicketStorage(mapper, path.toString()), routing, new TicketDirectory(true), new UUID(0, 1));
+    }
+
+    @Test
+    void orderQueriesDistinguishAbsenceAmbiguityAndFailureFromEvidence() throws Exception {
+        String foundTicket = create(Map.of("orderNumber", "DEMO-ORD-001", "serialNumber", "DEMO-41")).get("id").asText();
+        String result = mvc.perform(post("/api/tickets/" + foundTicket + "/order-queries")
+                        .contentType("application/json").content("{\"revision\":1}"))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.status").value("FOUND"))
+                .andExpect(jsonPath("$.sourceSystem").value("DEMO_ORDER_DIRECTORY"))
+                .andExpect(jsonPath("$.evidence.sourceRecordRef").value("DEMO-ORD-001-01"))
+                .andExpect(jsonPath("$.evidence.snapshot.deliveredOn").value("2026-03-12"))
+                .andReturn().getResponse().getContentAsString();
+        String evidence = mapper.readTree(result).at("/evidence/evidenceId").asText();
+        mvc.perform(get("/api/tickets/" + foundTicket + "/order-evidence/" + evidence))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.ticketRevision").value(1))
+                .andExpect(jsonPath("$.evidence.snapshot.channel").value("DEMO_DIRECT"));
+        for (var example : Map.of("DEMO-ORD-404", "NOT_FOUND", "DEMO-ORD-MULTIPLE", "AMBIGUOUS",
+                "DEMO-ORD-TIMEOUT", "FAILED").entrySet()) {
+            String id = create(Map.of("orderNumber", example.getKey())).get("id").asText();
+            mvc.perform(post("/api/tickets/" + id + "/order-queries")
+                            .contentType("application/json").content("{\"revision\":1}"))
+                    .andExpect(status().isCreated()).andExpect(jsonPath("$.status").value(example.getValue()))
+                    .andExpect(jsonPath("$.evidence").doesNotExist());
+            mvc.perform(get("/api/tickets/" + id + "/order-queries"))
+                    .andExpect(jsonPath("$[0].status").value(example.getValue()));
+            mvc.perform(get("/api/tickets/" + id + "/order-evidence/" + evidence)).andExpect(status().isNotFound());
+        }
+        mvc.perform(put("/api/tickets/" + foundTicket).contentType("application/json")
+                        .content("{\"revision\":1,\"details\":{\"orderNumber\":\"DEMO-ORD-002\"}}"))
+                .andExpect(status().isOk());
+        mvc.perform(post("/api/tickets/" + foundTicket + "/order-queries")
+                        .contentType("application/json").content("{\"revision\":1}"))
+                .andExpect(status().isConflict());
+        mvc.perform(get("/api/tickets/" + foundTicket + "/order-evidence/" + evidence))
+                .andExpect(jsonPath("$.evidence.snapshot.orderNumber").value("DEMO-ORD-001"));
+        var reopened = new FileTicketStorage(mapper, directory.resolve("tickets.json").toString());
+        assertThat(reopened.findOrderEvidence(UUID.fromString(foundTicket), UUID.fromString(evidence)).ticketRevision())
+                .isEqualTo(1);
+    }
+
+    @Test
+    void orderQueriesCanUseSerialAndRequireSavedIdentifiers() throws Exception {
+        String id = create(Map.of("serialNumber", "DEMO-SERIAL-MULTIPLE")).get("id").asText();
+        mvc.perform(post("/api/tickets/" + id + "/order-queries").contentType("application/json")
+                        .content("{\"revision\":1}"))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.matchedCount").value(2));
+        String empty = create(Map.of("symptom", "报修")).get("id").asText();
+        mvc.perform(post("/api/tickets/" + empty + "/order-queries").contentType("application/json")
+                        .content("{\"revision\":1}")).andExpect(status().isBadRequest());
+        mvc.perform(get("/api/tickets/" + empty + "/order-queries")).andExpect(jsonPath("$.length()").value(0));
     }
 
     @Test

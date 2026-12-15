@@ -1,5 +1,6 @@
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import OrderEvidencePanel from './OrderEvidencePanel.vue'
 
 const statuses = {
   STANDARD: '标准工单',
@@ -434,6 +435,7 @@ onMounted(refresh)
             <a :href="reference.url" target="_blank" rel="noopener noreferrer">{{ reference.id }}</a>
           </p>
         </div>
+        <OrderEvidencePanel v-if="selected" :ticket="selected" />
         <section v-if="selected" class="history" aria-labelledby="history-title">
           <div class="section-heading">
             <h2 id="history-title">分流历史</h2>

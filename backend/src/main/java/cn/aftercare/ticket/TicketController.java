@@ -13,10 +13,12 @@ import org.springframework.web.server.ResponseStatusException;
 class TicketController {
     private final TicketStore store;
     private final ObjectMapper mapper;
+    private final OrderEvidenceService orderEvidence;
 
-    TicketController(TicketStore store, ObjectMapper mapper) {
+    TicketController(TicketStore store, ObjectMapper mapper, OrderEvidenceService orderEvidence) {
         this.store = store;
         this.mapper = mapper;
+        this.orderEvidence = orderEvidence;
     }
 
     @GetMapping(params = {"!route", "!intakeStatus", "!queue", "!cursor", "!limit"})
@@ -43,6 +45,24 @@ class TicketController {
                                 @RequestParam(defaultValue = "30") int limit) {
         return store.history(id, cursor, limit);
     }
+
+    @PostMapping("/{id}/order-queries")
+    @ResponseStatus(HttpStatus.CREATED)
+    OrderQuery lookupOrder(@PathVariable UUID id, @RequestBody OrderLookup lookup) {
+        return orderEvidence.lookup(id, lookup.revision());
+    }
+
+    @GetMapping("/{id}/order-queries")
+    List<OrderQuery> orderQueries(@PathVariable UUID id) {
+        return orderEvidence.list(id);
+    }
+
+    @GetMapping("/{id}/order-evidence/{evidenceId}")
+    OrderQuery orderEvidence(@PathVariable UUID id, @PathVariable UUID evidenceId) {
+        return orderEvidence.get(id, evidenceId);
+    }
+
+    record OrderLookup(long revision) {}
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)

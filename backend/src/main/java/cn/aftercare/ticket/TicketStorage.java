@@ -19,6 +19,12 @@ interface TicketStorage {
 
     List<TicketRevision> revisions(UUID id, Long before, int limit);
 
+    void saveOrderQuery(OrderQuery query);
+
+    List<OrderQuery> orderQueries(UUID ticketId, int limit);
+
+    OrderQuery findOrderEvidence(UUID ticketId, UUID evidenceId);
+
     static ResponseStatusException conflict() {
         return conflict(null);
     }

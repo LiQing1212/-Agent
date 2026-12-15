@@ -25,6 +25,7 @@ class FileTicketStorage implements TicketStorage {
     private final Path file;
     private Map<UUID, List<TicketRevision>> history;
     private Map<String, TicketSubmission.Saved> submissions;
+    private Map<UUID, List<OrderQuery>> orderEvidence;
 
     FileTicketStorage(ObjectMapper mapper, @Value("${aftercare.ticket-file}") String file) throws IOException {
         this.mapper = mapper;
@@ -32,14 +33,11 @@ class FileTicketStorage implements TicketStorage {
         var stored = readFormat(mapper, this.file);
         this.history = stored.history();
         this.submissions = stored.submissions();
+        this.orderEvidence = stored.orderEvidence();
     }
 
-    static Map<UUID, List<TicketRevision>> read(ObjectMapper mapper, Path path) throws IOException {
-        return readFormat(mapper, path).history();
-    }
-
-    private static FileFormat readFormat(ObjectMapper mapper, Path path) throws IOException {
-        if (Files.notExists(path)) return new FileFormat(1, Map.of(), Map.of());
+    static FileFormat readFormat(ObjectMapper mapper, Path path) throws IOException {
+        if (Files.notExists(path)) return new FileFormat(1, Map.of(), Map.of(), Map.of());
         JsonNode root = mapper.readTree(path.toFile());
         if (root.has("schemaVersion")) {
             if (root.path("schemaVersion").asInt() != 1) throw new IOException("Unsupported ticket file version");
@@ -51,7 +49,7 @@ class FileTicketStorage implements TicketStorage {
             snapshots.put(ticket.id(), List.of(new TicketRevision(ticket, TicketRevision.Source.LEGACY_IMPORT,
                     ticket.updatedAt())));
         }
-        return new FileFormat(1, snapshots, Map.of());
+        return new FileFormat(1, snapshots, Map.of(), Map.of());
     }
 
     @Override
@@ -102,11 +100,42 @@ class FileTicketStorage implements TicketStorage {
         var nextSubmissions = new HashMap<>(submissions);
         if (submission != null) nextSubmissions.put(submission.storageKey(),
                 new TicketSubmission.Saved(submission.fingerprint(), snapshot.ticket()));
+        persist(new FileFormat(1, next, nextSubmissions, orderEvidence));
+        history = next;
+        submissions = nextSubmissions;
+        return snapshot.ticket();
+    }
+
+    @Override
+    public synchronized void saveOrderQuery(OrderQuery query) {
+        var next = new HashMap<>(orderEvidence);
+        var attempts = new ArrayList<>(next.getOrDefault(query.ticketId(), List.of()));
+        attempts.add(query);
+        next.put(query.ticketId(), List.copyOf(attempts));
+        persist(new FileFormat(1, history, submissions, next));
+        orderEvidence = next;
+    }
+
+    @Override
+    public synchronized List<OrderQuery> orderQueries(UUID ticketId, int limit) {
+        return orderEvidence.getOrDefault(ticketId, List.of()).stream()
+                .sorted(Comparator.comparing(OrderQuery::queriedAt).thenComparing(OrderQuery::queryId).reversed())
+                .limit(limit).toList();
+    }
+
+    @Override
+    public synchronized OrderQuery findOrderEvidence(UUID ticketId, UUID evidenceId) {
+        return orderEvidence.getOrDefault(ticketId, List.of()).stream()
+                .filter(item -> item.evidence() != null && item.evidence().evidenceId().equals(evidenceId))
+                .findFirst().orElse(null);
+    }
+
+    private void persist(FileFormat format) {
         try {
             Files.createDirectories(file.getParent());
             Path pending = Files.createTempFile(file.getParent(), "tickets-", ".tmp");
             try {
-                mapper.writeValue(pending.toFile(), new FileFormat(1, next, nextSubmissions));
+                mapper.writeValue(pending.toFile(), format);
                 Files.move(pending, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             } finally {
                 Files.deleteIfExists(pending);
@@ -114,15 +143,13 @@ class FileTicketStorage implements TicketStorage {
         } catch (IOException ex) {
             throw TicketStorage.unavailable(ex);
         }
-        history = next;
-        submissions = nextSubmissions;
-        return snapshot.ticket();
     }
 
     record FileFormat(int schemaVersion, Map<UUID, List<TicketRevision>> history,
-                      Map<String, TicketSubmission.Saved> submissions) {
+                      Map<String, TicketSubmission.Saved> submissions, Map<UUID, List<OrderQuery>> orderEvidence) {
         FileFormat {
             submissions = submissions == null ? Map.of() : submissions;
+            orderEvidence = orderEvidence == null ? Map.of() : orderEvidence;
         }
     }
 }

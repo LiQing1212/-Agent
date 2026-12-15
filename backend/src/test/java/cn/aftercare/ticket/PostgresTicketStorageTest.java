@@ -115,6 +115,25 @@ class PostgresTicketStorageTest {
                 new TicketRouting(false), new TicketDirectory(false), orgId);
     }
 
+    @Test
+    void storesOrderEvidenceAndAttemptWithoutMixingOrganizations() throws Exception {
+        var storage = new PostgresTicketStorage(mapper, URL, USER, PASSWORD, org, true, "");
+        var tickets = new TicketStore(storage, new TicketRouting(false), new TicketDirectory(false), org);
+        var service = new OrderEvidenceService(tickets, storage, true, "127.0.0.1");
+        var ticket = tickets.create(mapper.convertValue(Map.of("orderNumber", "DEMO-ORD-001"), Ticket.Details.class), null);
+        var attempt = service.lookup(ticket.id(), 1);
+        assertThat(attempt.status()).isEqualTo(OrderQuery.Status.FOUND);
+        var reopened = new PostgresTicketStorage(mapper, URL, USER, PASSWORD, org, true, "");
+        assertThat(reopened.findOrderEvidence(ticket.id(), attempt.evidence().evidenceId())).isEqualTo(attempt);
+        var foreign = new PostgresTicketStorage(mapper, URL, USER, PASSWORD, UUID.randomUUID(), true, "");
+        assertThat(foreign.orderQueries(ticket.id(), 30)).isEmpty();
+        assertThat(foreign.findOrderEvidence(ticket.id(), attempt.evidence().evidenceId())).isNull();
+        assertThatThrownBy(() -> storage.saveOrderQuery(new OrderQuery(UUID.randomUUID(), ticket.id(), 999,
+                attempt.sourceSystem(), attempt.queriedAt(), attempt.status(), 1, null, false, attempt.evidence())))
+                .isInstanceOf(ResponseStatusException.class);
+        assertThat(storage.orderQueries(ticket.id(), 30)).hasSize(1);
+    }
+
     private Ticket.Details details(String symptom) {
         return mapper.convertValue(Map.of("symptom", symptom), Ticket.Details.class);
     }

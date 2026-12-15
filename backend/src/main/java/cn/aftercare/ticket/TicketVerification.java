@@ -2,7 +2,6 @@ package cn.aftercare.ticket;
 
 import java.time.Instant;
 import java.util.Locale;
-import java.util.Map;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
@@ -23,7 +22,6 @@ record TicketVerification(Status order, Status serial, boolean identifiersConfli
 
 @Component
 final class TicketDirectory {
-    private static final Map<String, String> DEMO_ORDERS = Map.of("DEMO-ORD-001", "DEMO-41", "DEMO-ORD-002", "DEMO-42");
     private final boolean demoEnabled;
 
     TicketDirectory(@Value("${aftercare.verification.demo-enabled}") boolean demoEnabled) {
@@ -34,17 +32,17 @@ final class TicketDirectory {
         String order = details.orderNumber().toUpperCase(Locale.ROOT);
         String serial = details.serialNumber().toUpperCase(Locale.ROOT);
         if (!demoEnabled || (order.isEmpty() && serial.isEmpty())) return TicketVerification.NOT_CHECKED;
-        var orderStatus = lookup(order, "DEMO-ORD", DEMO_ORDERS.containsKey(order));
-        var serialStatus = lookup(serial, "DEMO-SERIAL", DEMO_ORDERS.containsValue(serial));
+        var orderStatus = lookup(order, "DEMO-ORD", DemoOrderCatalog.find(order, "").size());
+        var serialStatus = lookup(serial, "DEMO-SERIAL", DemoOrderCatalog.find("", serial).size());
         boolean conflict = orderStatus == TicketVerification.Status.FOUND && serialStatus == TicketVerification.Status.FOUND
-                && !DEMO_ORDERS.get(order).equals(serial);
+                && DemoOrderCatalog.find(order, serial).isEmpty();
         return new TicketVerification(orderStatus, serialStatus, conflict, "DEMO_DIRECTORY", Instant.now());
     }
 
-    private static TicketVerification.Status lookup(String value, String demoPrefix, boolean exists) {
+    private static TicketVerification.Status lookup(String value, String demoPrefix, int count) {
         if (value.isEmpty()) return TicketVerification.Status.NOT_CHECKED;
         if (value.equals(demoPrefix + "-TIMEOUT")) return TicketVerification.Status.UNAVAILABLE;
-        if (value.equals(demoPrefix + "-MULTIPLE")) return TicketVerification.Status.AMBIGUOUS;
-        return exists ? TicketVerification.Status.FOUND : TicketVerification.Status.NOT_FOUND;
+        if (value.equals(demoPrefix + "-MULTIPLE") || count > 1) return TicketVerification.Status.AMBIGUOUS;
+        return count == 1 ? TicketVerification.Status.FOUND : TicketVerification.Status.NOT_FOUND;
     }
 }
