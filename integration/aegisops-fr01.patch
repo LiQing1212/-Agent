@@ -1,0 +1,300 @@
+--- /dev/null
++++ b/services/ops-api/src/main/java/dev/enterprise/ops/AftersalesRouting.java
+@@ -0,0 +1,28 @@
++package dev.enterprise.ops;
++
++import java.util.List;
++import java.util.Map;
++
++/** Versioned routing explanation for a frozen TRONXY intake round. */
++record AftersalesRouting(String route, String ruleId, String ruleVersion, String reason,
++                         List<String> missingFields, List<String> failedChecks) {
++  static final String VERSION = "tronxy-demo-1";
++
++  static AftersalesRouting assess(AftersalesController.Intake intake, Map<String, Boolean> checks) {
++    var missingFields = new java.util.ArrayList<String>();
++    if (intake.serial_no().isBlank()) missingFields.add("serial_no");
++    if (intake.part_no().isBlank()) missingFields.add("part_no");
++    if (intake.inspection().isBlank()) missingFields.add("inspection");
++    var failedChecks = checks.entrySet().stream().filter(entry -> !entry.getValue())
++        .map(Map.Entry::getKey).toList();
++    if (failedChecks.isEmpty()) {
++      return new AftersalesRouting("STANDARD", "TRONXY_STANDARD", VERSION,
++          "订单、设备、保修、库存及技术确认通过，进入标准核验。",
++          List.copyOf(missingFields), failedChecks);
++    }
++    return new AftersalesRouting("COMPLEX", "TRONXY_REVIEW", VERSION,
++        missingFields.isEmpty() ? "部分校验未通过，需要进一步调查或人工复核。"
++            : "资料尚未齐备，补录后按最新工单重新判定。",
++        List.copyOf(missingFields), failedChecks);
++  }
++}
+--- a/services/ops-api/src/main/java/dev/enterprise/ops/AftersalesService.java
++++ b/services/ops-api/src/main/java/dev/enterprise/ops/AftersalesService.java
+@@ -46,7 +46,8 @@
+     var c = runs.one("SELECT * FROM aftersales_case WHERE id=? AND org_id=?", id, org);
+     return Map.of("id", id, "latest_run", c.get("latest_run"),
+         "rounds", runs.rows("""
+-          SELECT r.id,r.status,r.created_at,r.result,r.error_code,s.intake,v.decision,v.note,v.actor,v.created_at AS reviewed_at,
++          SELECT r.id,r.status,r.created_at,r.result,r.error_code,s.intake,s.snapshot->'routing' AS routing,
++            v.decision,v.note,v.actor,v.created_at AS reviewed_at,
+                  t.id AS ticket_id
+           FROM aftersales_round s JOIN agent_run r ON r.id=s.run_id
+           LEFT JOIN aftersales_review v ON v.run_id=r.id
+@@ -114,8 +115,9 @@
+     checks.put("compatible_part", !p.isEmpty() && input.part_no().strip().equals(o.get("compatible_part")));
+     checks.put("in_stock", !p.isEmpty() && ((Number) p.get("available")).intValue() > 0);
+     checks.put("confirmed_failure", input.confirmed_part_failure() && !input.inspection().isBlank());
++    var routing = AftersalesRouting.assess(input, checks);
+     return Map.of("order", o, "stock", p, "checks", checks, "policy", "TRONXY 售后演示规则 v1",
+-        "as_of", today.toString(), "eligible", checks.values().stream().allMatch(Boolean::booleanValue));
++        "as_of", today.toString(), "eligible", routing.route().equals("STANDARD"), "routing", routing);
+   }
+ 
+   @Transactional
+--- a/services/agent-service/ops_agent/aftersales.py
++++ b/services/agent-service/ops_agent/aftersales.py
+@@ -92,6 +92,8 @@
+             "policy": {k: facts[k] for k in ("policy", "checks", "as_of", "eligible")},
+             "intake": intake,
+         }
++        if facts.get("routing"):
++            payloads["policy"]["routing"] = facts["routing"]
+         if intake["strategy"] == "RAG" or (intake["strategy"] == "AUTO" and not facts["eligible"]):
+             knowledge = KnowledgeStore(settings)
+             # Search model/symptom only, with the case organization and application scope fixed.
+--- a/apps/web/src/AftersalesPage.vue
++++ b/apps/web/src/AftersalesPage.vue
+@@ -9,6 +9,8 @@
+ type Round = {
+   id: string; status: string; created_at: string; result?: any; intake: Intake;
+   decision?: string; note?: string; actor?: string; error_code?: string; ticket_id?: string;
++  routing?: { route: "STANDARD" | "COMPLEX"; ruleId: string; ruleVersion: string; reason: string;
++    missingFields: string[]; failedChecks: string[] };
+ };
+ type Evidence = { id: string; source_type: string; snippet: string; locator: string };
+ type CaseDetail = { id: string; latest_run: string; rounds: Round[]; dispatch: any[] };
+@@ -240,6 +242,15 @@
+           </select>
+         </label>
+         <p class="after-content">{{ round.intake.symptom }}</p>
++        <div v-if="round.routing" class="after-finding">
++          <strong>{{ round.routing.route === "STANDARD" ? "标准工单" : "复杂工单" }}</strong>
++          <p>{{ round.routing.reason }}</p>
++          <p v-if="round.routing.missingFields.length">待补资料 ·
++            {{ round.routing.missingFields.map(key => factLabels[key] ?? key).join("、") }}</p>
++          <p v-if="round.routing.failedChecks.length">待核验 ·
++            {{ round.routing.failedChecks.map(key => checkLabels[key] ?? key).join("、") }}</p>
++          <small>规则 {{ round.routing.ruleId }} · {{ round.routing.ruleVersion }}</small>
++        </div>
+         <p v-if="!terminal(round.status)" class="muted" role="status">{{ progress || "等待调查任务…" }}</p>
+         <el-alert v-if="round.error_code" :title="'调查未完成 · ' + round.error_code" type="error" :closable="false" />
+         <template v-if="round.result">
+--- a/apps/web/vite.config.ts
++++ b/apps/web/vite.config.ts
+@@ -2,6 +2,6 @@
+ import vue from "@vitejs/plugin-vue";
+ export default defineConfig({
+   plugins: [vue()],
+-  server: { port: 5173, proxy: { "/api": "http://localhost:8080" } },
++  server: { port: 5173, proxy: { "/api": process.env.OPS_WEB_PROXY_TARGET ?? "http://localhost:8080" } },
+   build: { chunkSizeWarningLimit: 1000 },
+ });
+--- /dev/null
++++ b/scripts/verify-integrated-aftersales.py
+@@ -0,0 +1,167 @@
++import os
++import subprocess as sp
++import sys
++import tempfile
++import time
++from pathlib import Path
++from uuid import uuid4
++
++import httpx
++import psycopg
++from psycopg import sql
++
++repo = Path(__file__).resolve().parents[1]
++pg = Path("D:/heima/code/Agent/tmp/pg/bin")
++env = dict(os.environ)
++for line in (repo / ".env.example").read_text(encoding="utf-8").splitlines():
++    if line and not line.startswith("#"):
++        k, v = line.split("=", 1)
++        env[k] = v
++env.update(SERVER_ADDRESS="127.0.0.1", REDIS_HOST="127.0.0.1", REDIS_PORT="56392",
++           REDIS_URL="redis://127.0.0.1:56392/0", LAB_ENABLED="false", PYTHONUTF8="1",
++           DATABASE_URL="jdbc:postgresql://127.0.0.1:55452/postgres",
++           CHECKPOINT_DATABASE_URL=f"postgresql://agent_worker:{env['AGENT_DB_PASSWORD']}@127.0.0.1:55452/postgres?options=-csearch_path%3Dagent%2Cpublic",
++           OPS_API_URL="http://127.0.0.1:18101", NODE_OPTIONS="--dns-result-order=ipv4first")
++env.update(PORT="18101", AGENT_SERVICE_URL="http://127.0.0.1:18102", OPS_WEB_PROXY_TARGET=env["OPS_API_URL"],
++           PYTHONPATH=str(repo/"services/agent-service"))
++dir = Path(tempfile.mkdtemp(prefix="aegis-integration-"))
++pg_password = uuid4().hex
++print(dir, flush=True)
++procs = []
++
++def launch(name, cmd, cwd=repo):
++    log = (dir / (name + ".log")).open("wb")
++    p = sp.Popen([str(x) for x in cmd], cwd=cwd, env=env, stdout=log, stderr=sp.STDOUT,
++                 creationflags=sp.CREATE_NO_WINDOW)
++    procs.append((name, p, log))
++    return p
++
++def wait_url(url, proc, timeout=50):
++    deadline = time.monotonic() + timeout
++    while time.monotonic() < deadline and proc.poll() is None:
++        try:
++            if httpx.get(url, timeout=2).is_success:
++                return
++        except httpx.HTTPError:
++            pass
++        time.sleep(.5)
++    raise RuntimeError(f"unavailable {url}, exit={proc.poll()}")
++
++def check(response, status=200):
++    assert response.status_code == status, (response.status_code, response.text)
++    return response.json() if response.content else None
++
++try:
++    pwfile = dir/"init-password"
++    pwfile.write_text(pg_password+"\n")
++    init = launch("init", [pg/"initdb.exe", "-D", dir/"pgdata", "-U", "postgres", "-A", "scram-sha-256", "--pwfile", pwfile, "--encoding=UTF8", "--no-locale"])
++    assert init.wait(timeout=45) == 0
++    pwfile.unlink()
++    pgproc = launch("pg", [pg/"postgres.exe", "-D", dir/"pgdata", "-p", "55452", "-h", "127.0.0.1"])
++    redis = launch("redis", ["D:/heimasoftware/redis-windows-7.2.3/redis-server.exe", "--port", "56392",
++                             "--bind", "127.0.0.1", "--dir", dir, "--save", "", "--appendonly", "no"])
++    for attempt in range(30):
++        try:
++            conn = psycopg.connect("host=127.0.0.1 port=55452 user=postgres dbname=postgres connect_timeout=2", password=pg_password, autocommit=True)
++            break
++        except psycopg.OperationalError:
++            if attempt == 29:
++                raise
++            time.sleep(.5)
++    with conn as db:
++        db.execute("CREATE EXTENSION vector")
++        for role, password in (("ops_api", env["DB_PASSWORD"]), ("agent_worker", env["AGENT_DB_PASSWORD"])):
++            db.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(sql.Identifier(role), sql.Literal(password)))
++        for schema, role in (("ops", "ops_api"), ("agent", "agent_worker"), ("knowledge", "agent_worker")):
++            db.execute(sql.SQL("CREATE SCHEMA {} AUTHORIZATION {}").format(sql.Identifier(schema), sql.Identifier(role)))
++    java = launch("java", ["D:/heimasoftware/jdk21/bin/java.exe", "-jar", repo/"services/ops-api/target/ops-api-0.1.0.jar"])
++    wait_url(env["OPS_API_URL"] + "/actuator/health", java)
++    worker = launch("worker", [sys.executable, "-c", "import asyncio,uvicorn; asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy()); asyncio.run(uvicorn.Server(uvicorn.Config('ops_agent.main:app',host='127.0.0.1',port=18102)).serve())"], repo/"services/agent-service")
++    wait_url("http://127.0.0.1:18102/health", worker)
++    print("Services healthy", flush=True)
++
++    def client(user):
++        return httpx.Client(base_url=env["OPS_API_URL"] + "/api", auth=(user, env["DEMO_PASSWORD"]), timeout=15)
++
++    with client("ops-demo") as operator, client("approver-demo") as approver, client("city-demo") as city:
++        import json
++        for doc in json.loads((repo/"knowledge/aftersales.json").read_text(encoding="utf-8")):
++            check(operator.post("/knowledge/documents", json=doc))
++        catalog = check(operator.get("/aftersales/catalog"))
++        assert len(catalog["orders"]) == 3
++        assert not check(city.get("/aftersales/catalog"))["enabled"]
++
++        def submit(intake, path="/aftersales/cases", key=None):
++            return check(operator.post(path, json=intake, headers={"Idempotency-Key": key or str(uuid4())}))
++
++        def finished(case):
++            for _ in range(60):
++                record = check(operator.get("/aftersales/cases/" + case["id"]))
++                round = next(row for row in record["rounds"] if row["id"] == case["run_id"])
++                if round["status"] not in {"QUEUED", "RUNNING"}:
++                    return round
++                time.sleep(.5)
++            raise RuntimeError("investigation did not finish")
++
++        standard = dict(order_no="CX-1001", serial_no="DEMO-CRUX-001", model="CRUX 1",
++                        symptom="Wind fan issue", part_no="CRUX-FAN", strategy="AUTO",
++                        inspection="Technician verified component failure", confirmed_part_failure=True)
++        key = str(uuid4())
++        case = submit(standard, key=key)
++        assert submit(standard, key=key) == case
++        check(operator.post("/aftersales/cases", json={**standard, "symptom":"different"}, headers={"Idempotency-Key":key}), 409)
++        check(city.get("/aftersales/cases/" + case["id"]), 404)
++        round = finished(case)
++        assert round["status"] == "SUCCEEDED", round
++        assert round["result"]["path"] == "RULES" and round["ticket_id"]
++        assert round["routing"]["route"]=="STANDARD" and round["routing"]["ruleVersion"]=="tronxy-demo-1"
++        evidence=check(operator.get("/runs/" + round["id"] + "/evidence"))
++        assert len(evidence)==4
++        policy=next(row for row in evidence if row["source_type"]=="aftersales_policy")
++        raw=check(operator.get(policy["locator"].removeprefix("/api")))
++        assert json.loads(raw["raw_content"])["routing"]==round["routing"]
++        review = "/aftersales/cases/" + case["id"] + "/review"
++        approve = dict(run_id=round["id"], decision="APPROVE", note="Verified")
++        check(operator.post(review, json=approve), 403)
++        a = check(approver.post(review, json=approve))
++        b = check(approver.post(review, json=approve))
++        assert a == b and len(a["dispatch"]) == 1
++        assert next(p for p in check(operator.get("/aftersales/catalog"))["parts"] if p["part_no"] == "CRUX-FAN")["available"] == 19
++        print("Standard flow, organization and role checks, approval/idempotent stock deduction passed", flush=True)
++
++        complex_case = dict(standard, order_no="CX-1002", serial_no="", model="VEHO 600 PRO V2",
++                            symptom="VEHO 600 PRO V2", inspection="", part_no="VEHO-SENSOR", confirmed_part_failure=False)
++        c = submit(complex_case)
++        r = finished(c)
++        assert r["routing"]["route"]=="COMPLEX" and "serial_no" in r["routing"]["missingFields"]
++        assert r["status"] == "PARTIAL" and r["result"]["path"] == "AGENT" and not r["result"]["model_used"], r
++        e = check(operator.get("/runs/" + r["id"] + "/evidence"))
++        knowledge = next(row for row in e if row["source_type"] == "aftersales_knowledge")
++        raw = check(operator.get(knowledge["locator"].removeprefix("/api")))
++        assert json.loads(raw["raw_content"])["matches"], raw
++        route = "/aftersales/cases/" + c["id"]
++        check(approver.post(route + "/review", json=dict(approve, run_id=r["id"])), 409)
++        new = submit(dict(complex_case, serial_no="DEMO-VEHO-002", strategy="RAG"),
++                     route + "/investigate?previousRun=" + r["id"])
++        assert new["id"] == c["id"] and new["run_id"] != c["run_id"]
++        nr = finished(new)
++        assert "serial_no" not in nr["routing"]["missingFields"]
++        assert nr["result"]["checks"]["serial_matches"] and nr["result"]["path"] == "RAG"
++        assert len(check(operator.get(route))["rounds"]) == 2
++        check(approver.post(route + "/review", json=dict(approve, run_id=r["id"])), 409)
++        print("Complex flow, knowledge citation, revised intake and stale approval checks passed", flush=True)
++
++    vite = launch("vite", ["D:/heimasoftware/node.exe", "./node_modules/vite/bin/vite.js", "--host", "127.0.0.1", "--port", "15185", "--strictPort"], repo/"apps/web")
++    wait_url("http://127.0.0.1:15185", vite)
++    browser = launch("browser", ["D:/heimasoftware/node.exe", repo/"scripts/verify-integrated-browser.cjs"])
++    assert browser.wait(timeout=55) == 0, (dir/"browser.log").read_text(encoding="utf-8")
++    print((dir/"browser.log").read_text(encoding="utf-8"), flush=True)
++finally:
++    for name, p, log in reversed(procs):
++        if name == "pg" and p.poll() is None:
++            sp.run([str(pg/"pg_ctl.exe"), "stop", "-D", str(dir/"pgdata"), "-m", "fast", "-w"],
++                   capture_output=True, timeout=15, creationflags=sp.CREATE_NO_WINDOW)
++        if p.poll() is None:
++            p.terminate()
++        log.close()
++
+--- /dev/null
++++ b/scripts/verify-integrated-browser.cjs
+@@ -0,0 +1,25 @@
++const { chromium } = require('../apps/web/node_modules/@playwright/test');
++(async () => {
++  const browser = await chromium.launch({executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true});
++  try {
++    const page = await browser.newPage({viewport: {width: 1440,height: 1000}});
++    page.on('pageerror', e => console.log('page error:', e.message));
++    await page.goto('http://127.0.0.1:15185');
++    await page.getByRole('textbox',{name:'账号',exact:true}).fill('ops-demo');
++    await page.getByRole('textbox',{name:'密码',exact:true}).fill(process.env.DEMO_PASSWORD);
++    await page.getByRole('button',{name:'登录',exact:true}).click();
++    await page.getByRole('button',{name:'设备售后',exact:true}).click();
++    await page.getByRole('button',{name:'VEHO 600 PRO V2',exact:true}).click();
++    await page.getByRole('button',{name:'提交调查',exact:true}).click();
++    await page.getByText('需要补充资料或跨部门复核，当前无法提交补发。',{exact:true}).waitFor({timeout:25000});
++    await page.getByText('规则 TRONXY_REVIEW · tronxy-demo-1',{exact:true}).waitFor();
++    await page.getByRole('button',{name:'设备知识检索',exact:true}).click();
++    await page.getByText('命中的知识段落',{exact:true}).waitFor();
++    await page.getByRole('button',{name:'工单中心',exact:true}).click();
++    await page.getByRole('button',{name:'查看诊断与证据',exact:true}).first().click();
++    await page.getByRole('heading',{name:'调查与处置',exact:true}).waitFor();
++    await page.getByText('需要补充资料或跨部门复核，当前无法提交补发。',{exact:true}).waitFor();
++    console.log('Browser intake, SSE result, cited knowledge and ticket navigation passed');
++  } finally { await browser.close(); }
++})().catch(e => { console.error(e); process.exitCode = 1; });
++
