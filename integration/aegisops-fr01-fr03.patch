@@ -1,0 +1,800 @@
+--- /dev/null
++++ b/services/ops-api/src/main/java/dev/enterprise/ops/AftersalesRouting.java
+@@ -0,0 +1,28 @@
++package dev.enterprise.ops;
++
++import java.util.List;
++import java.util.Map;
++
++/** Versioned routing explanation for a frozen TRONXY intake round. */
++record AftersalesRouting(String route, String ruleId, String ruleVersion, String reason,
++                         List<String> missingFields, List<String> failedChecks) {
++  static final String VERSION = "tronxy-demo-1";
++
++  static AftersalesRouting assess(AftersalesController.Intake intake, Map<String, Boolean> checks) {
++    var missingFields = new java.util.ArrayList<String>();
++    if (intake.serial_no().isBlank()) missingFields.add("serial_no");
++    if (intake.part_no().isBlank()) missingFields.add("part_no");
++    if (intake.inspection().isBlank()) missingFields.add("inspection");
++    var failedChecks = checks.entrySet().stream().filter(entry -> !entry.getValue())
++        .map(Map.Entry::getKey).toList();
++    if (failedChecks.isEmpty()) {
++      return new AftersalesRouting("STANDARD", "TRONXY_STANDARD", VERSION,
++          "订单、设备、保修、库存及技术确认通过，进入标准核验。",
++          List.copyOf(missingFields), failedChecks);
++    }
++    return new AftersalesRouting("COMPLEX", "TRONXY_REVIEW", VERSION,
++        missingFields.isEmpty() ? "部分校验未通过，需要进一步调查或人工复核。"
++            : "资料尚未齐备，补录后按最新工单重新判定。",
++        List.copyOf(missingFields), failedChecks);
++  }
++}
+--- a/services/ops-api/src/main/java/dev/enterprise/ops/AftersalesService.java
++++ b/services/ops-api/src/main/java/dev/enterprise/ops/AftersalesService.java
+@@ -46,7 +46,8 @@
+     var c = runs.one("SELECT * FROM aftersales_case WHERE id=? AND org_id=?", id, org);
+     return Map.of("id", id, "latest_run", c.get("latest_run"),
+         "rounds", runs.rows("""
+-          SELECT r.id,r.status,r.created_at,r.result,r.error_code,s.intake,v.decision,v.note,v.actor,v.created_at AS reviewed_at,
++          SELECT r.id,r.status,r.created_at,r.result,r.error_code,s.intake,s.snapshot->'routing' AS routing,
++            v.decision,v.note,v.actor,v.created_at AS reviewed_at,
+                  t.id AS ticket_id
+           FROM aftersales_round s JOIN agent_run r ON r.id=s.run_id
+           LEFT JOIN aftersales_review v ON v.run_id=r.id
+@@ -94,8 +95,10 @@
+     } else {
+       db.update("UPDATE aftersales_case SET latest_run=? WHERE id=?", runId, caseId);
+     }
+-    db.update("INSERT INTO aftersales_round VALUES (?,?,?::jsonb,?::jsonb)",
+-        runId, caseId, Json.write(input), Json.write(facts(org, input)));
++    db.update("""
++        INSERT INTO aftersales_round (run_id, case_id, intake, snapshot, previous_run_id)
++        VALUES (?,?,?::jsonb,?::jsonb,?)
++        """, runId, caseId, Json.write(input), Json.write(facts(org, input)), previous);
+     runs.audit(org, actor, "AFTERSALES_INVESTIGATION", caseId.toString(), Map.of("run_id", runId));
+     return Map.of("id", caseId, "run_id", runId);
+   }
+@@ -114,14 +117,16 @@
+     checks.put("compatible_part", !p.isEmpty() && input.part_no().strip().equals(o.get("compatible_part")));
+     checks.put("in_stock", !p.isEmpty() && ((Number) p.get("available")).intValue() > 0);
+     checks.put("confirmed_failure", input.confirmed_part_failure() && !input.inspection().isBlank());
++    var routing = AftersalesRouting.assess(input, checks);
+     return Map.of("order", o, "stock", p, "checks", checks, "policy", "TRONXY 售后演示规则 v1",
+-        "as_of", today.toString(), "eligible", checks.values().stream().allMatch(Boolean::booleanValue));
++        "as_of", today.toString(), "eligible", routing.route().equals("STANDARD"), "routing", routing,
++        "draft_contract", 1);
+   }
+ 
+   @Transactional
+   public Object snapshot(UUID id, UUID lease) {
+     runs.requireLease(id, lease);
+-    return runs.one("SELECT intake,snapshot,case_id FROM aftersales_round WHERE run_id=?", id);
++    return runs.one("SELECT intake,snapshot,case_id,previous_run_id FROM aftersales_round WHERE run_id=?", id);
+   }
+ 
+   @Transactional
+--- a/services/ops-api/src/main/java/dev/enterprise/ops/RunService.java
++++ b/services/ops-api/src/main/java/dev/enterprise/ops/RunService.java
+@@ -466,6 +466,28 @@
+             || !run.get("data_version").equals(evidence.get("version")))
+           throw error(422, "引用已过期或版本不适用");
+       }
++      if ("tronxy-aftersales-demo".equals(run.get("asset_id"))) {
++        var round = one("SELECT intake,snapshot FROM aftersales_round WHERE run_id=?", id);
++        var snapshot = (Map<?, ?>) round.get("snapshot");
++        if (snapshot.containsKey("draft_contract")) {
++          if (!(input.result().get("draft") instanceof Map<?, ?> draft)
++              || !(draft.get("facts") instanceof List<?>)
++              || !(draft.get("questions") instanceof List<?>)) throw error(422, "缺少结构化售后草稿");
++          if ("REPLACEMENT_REVIEW".equals(input.result().get("disposition"))) {
++            var order = (Map<?, ?>) snapshot.get("order");
++            var stock = (Map<?, ?>) snapshot.get("stock");
++            if (!Boolean.TRUE.equals(snapshot.get("eligible"))
++                || !(draft.get("replacement") instanceof Map<?, ?> replacement)
++                || !Objects.equals(order.get("order_no"), replacement.get("order_no"))
++                || !Objects.equals(stock.get("part_no"), replacement.get("part_no"))
++                || !(replacement.get("quantity") instanceof Integer quantity) || quantity != 1
++                || !(replacement.get("evidence_ids") instanceof List<?> citations) || citations.size() != 3)
++              throw error(422, "补发草稿与已核实订单或配件不一致");
++          } else if (draft.get("replacement") != null) {
++            throw error(422, "当前调查不能生成补发草稿");
++          }
++        }
++      }
+       db.update(
+           "INSERT INTO ticket(id,run_id,org_id,asset_id,title,body) VALUES (?,?,?,?,?,?::jsonb) ON"
+               + " CONFLICT(run_id) DO NOTHING",
+--- /dev/null
++++ b/services/ops-api/src/main/resources/db/migration/V10__aftersales_lineage.sql
+@@ -0,0 +1,2 @@
++ALTER TABLE aftersales_round
++    ADD COLUMN previous_run_id uuid REFERENCES aftersales_round(run_id);
+--- a/services/agent-service/ops_agent/aftersales.py
++++ b/services/agent-service/ops_agent/aftersales.py
+@@ -5,6 +5,8 @@
+ from typing import TypedDict
+ from uuid import UUID, uuid5
+ 
++import httpx
++import psycopg
+ from deepagents import create_deep_agent
+ from deepagents.middleware.filesystem import FilesystemPermission
+ from langchain.agents.middleware import AgentMiddleware, ModelCallLimitMiddleware, ToolCallLimitMiddleware
+@@ -13,6 +15,7 @@
+ from langchain_core.tools import tool
+ from langgraph.graph import END, START, StateGraph
+ from pydantic import BaseModel, Field
++from starlette.exceptions import HTTPException
+ 
+ from .investigator import ReadOnlyStateBackend, chat_model
+ from .knowledge import KnowledgeStore
+@@ -72,6 +75,8 @@
+     input: dict
+     evidence: dict
+     report: dict
++    previous: dict
++    evidence_run_id: str
+ 
+ 
+ def build_aftersales_workflow(settings, api, run, checkpointer):
+@@ -82,29 +87,40 @@
+ 
+     async def scope(state):
+         await step("aftersales_scope", "已确认工单范围，正在读取冻结的受理与业务快照")
+-        return {"input": await api.call("GET", run_id, "aftersales", lease)}
++        current = await api.call("GET", run_id, "aftersales", lease)
++        previous = {}
++        if current.get("previous_run_id") and current["previous_run_id"] == state.get("evidence_run_id"):
++            previous = state.get("evidence", {})
++        return {"input": current, "previous": previous, "evidence": {}, "report": {}, "evidence_run_id": ""}
+ 
+     async def collect(state):
+         intake, facts = state["input"]["intake"], state["input"]["snapshot"]
+         payloads = {
+-            "order": facts["order"] or {"status": "未找到该订单"},
+-            "stock": facts["stock"] or {"status": "未找到该配件"},
+-            "policy": {k: facts[k] for k in ("policy", "checks", "as_of", "eligible")},
++            "order": {**facts["order"], "lookup_status": "FOUND" if facts["order"] else "NOT_FOUND"},
++            "stock": {**facts["stock"], "lookup_status": "FOUND" if facts["stock"] else "NOT_FOUND"},
++            "policy": {**{k: facts[k] for k in ("policy", "checks", "as_of", "eligible")},
++                       "lookup_status": "FOUND" if facts["order"] else "NOT_FOUND"},
+             "intake": intake,
+         }
++        if facts.get("routing"):
++            payloads["policy"]["routing"] = facts["routing"]
+         if intake["strategy"] == "RAG" or (intake["strategy"] == "AUTO" and not facts["eligible"]):
+             knowledge = KnowledgeStore(settings)
+             # Search model/symptom only, with the case organization and application scope fixed.
+-            found = await knowledge.search({
++            query = {
+                 "org_id": run["org_id"], "system_id": "tronxy-aftersales",
+                 "environment": run["environment"], "asset_id": run["asset_id"],
+                 "query": f'{intake["model"]} {intake["symptom"]}',
+                 "at": run["time_end"], "case_id": state["input"]["case_id"],
+                 "permission_scope": f'{run["created_by"]}:aftersales',
+-            })
++            }
++            try:
++                found = await knowledge.search(query)
++            except (psycopg.Error, httpx.HTTPError, TimeoutError, HTTPException):
++                found = None
+             model = intake["model"].strip().lower()
+             matches = [
+-                match for match in found["matches"]
++                match for match in (found["matches"] if found else [])
+                 if match["source"] != "project://knowledge/aftersales.json"
+                 or (
+                     not match["text"].strip().startswith("#")
+@@ -113,29 +129,50 @@
+                 )
+             ]
+             payloads["knowledge"] = {
+-                "mode": found["mode"],
+-                "message": found["message"] if matches else "当前范围内没有命中适用的知识段落",
++                "mode": found["mode"] if found else "unavailable",
++                "lookup_status": "FAILED" if found is None else "FOUND" if matches else "NOT_FOUND",
++                "message": ("资料检索暂不可用" if found is None else found["message"] if matches
++                            else "当前范围内没有命中适用的知识段落"),
+                 "matches": [
+-                    {k: m[k] for k in ("citation", "source", "text", "version", "section")}
++                    {**{k: m[k] for k in ("citation", "source", "text", "version", "section")},
++                     "document_title": m.get("title"), "applicable_model": intake["model"],
++                     "paragraph": m.get("paragraph")}
+                     for m in matches[:4]
+                 ],
+                 "manual_reference": PUBLIC_MANUALS.get(model),
+             }
+         evidence = {}
++        previous = state.get("previous", {})
+         for key, value in payloads.items():
+             kind, label = SOURCES[key]
+             raw = json.dumps(value, ensure_ascii=False, sort_keys=True)
+             digest = sha256(raw.encode()).hexdigest()
+             evidence_id = str(uuid5(UUID(run_id), f"{kind}:{digest}"))
++            prior = previous.get(key)
++            reused = (prior is not None and key != "stock" and value == prior.get("content")
++                      and value.get("lookup_status") != "FAILED"
++                      and (key != "knowledge" or intake["model"] == previous.get("intake", {}).get("content", {}).get("model")
++                           and intake["symptom"] == previous.get("intake", {}).get("content", {}).get("symptom")))
++            provenance = {
++                "label": label, "status": value.get("lookup_status", "FOUND"),
++                "record_id": value.get("order_no") or value.get("part_no") or value.get("policy") or str(evidence_id),
++                "queried_at": run["time_end"],
++                "revision_status": "REUSED" if reused else "REFRESHED" if prior else "NEW",
++            }
++            if prior:
++                provenance["previous_evidence_id"] = prior["id"]
++                if reused:
++                    old_provenance = prior.get("provenance", {})
++                    provenance["source_queried_at"] = old_provenance.get("source_queried_at") or old_provenance.get("queried_at")
+             await api.call("POST", run_id, "evidence", lease, {
+                 "evidence_id": evidence_id, "source_type": kind, "asset_id": run["asset_id"],
+                 "environment": run["environment"], "observed_at": run["time_end"],
+-                "query": {"label": label}, "content_hash": digest, "data_origin": run["data_origin"],
++                "query": provenance, "content_hash": digest, "data_origin": run["data_origin"],
+                 "version": run["data_version"], "snippet": label + " · " + raw[:420], "raw_content": raw,
+             })
+-            evidence[key] = {"id": evidence_id, "label": label, "content": value}
++            evidence[key] = {"id": evidence_id, "label": label, "content": value, "provenance": provenance}
+         await step("aftersales_evidence", "已固化订单、备件、规则及适用知识证据")
+-        return {"evidence": evidence}
++        return {"evidence": evidence, "evidence_run_id": run_id}
+ 
+     async def analyze(state):
+         intake, facts = state["input"]["intake"], state["input"]["snapshot"]
+@@ -147,6 +184,8 @@
+         )
+         checks = facts["checks"]
+         missing = [message for key, message in LABELS.items() if not checks[key]]
++        if evidence.get("knowledge", {}).get("content", {}).get("lookup_status") == "FAILED":
++            missing.append("资料系统查询失败，请重试或由售后核实")
+         report = {
+             "summary": "演示规则校验通过，可提请人工复核补发。" if eligible
+             else "需要补充资料或跨部门复核，当前无法提交补发。",
+@@ -155,6 +194,8 @@
+             "disposition": "REPLACEMENT_REVIEW" if eligible else "MANUAL_FOLLOWUP",
+             "ai_mode": settings.ai_mode, "data_origin": run["data_origin"], "model_used": False,
+             "usage": None,
++            "evidence_refresh": [{"source_type": SOURCES[key][0], **item["provenance"]}
++                                 for key, item in evidence.items()],
+         }
+         if path == "AGENT" and settings.ai_mode == "live":
+             async def read(key):
+@@ -212,8 +253,17 @@
+             report["analysis"] = assessment.summary
+             report["questions"] = assessment.questions
+             usage = [m.usage_metadata for m in output["messages"] if getattr(m, "usage_metadata", None)]
+-            report["usage"] = {"model_responses": len(usage), "total_tokens": sum(m["total_tokens"] for m in usage)} if usage else None
++            if usage:
++                report["usage"] = {
++                    "model_responses": len(usage), "total_tokens": sum(item["total_tokens"] for item in usage),
++                    "input_tokens": sum(item["input_tokens"] for item in usage),
++                    "output_tokens": sum(item["output_tokens"] for item in usage),
++                }
++            report["tool_errors"] = sum(message.type == "tool" and getattr(message, "status", None) == "error"
++                                        for message in output["messages"])
+             report["model_used"] = True
++        if facts.get("draft_contract"):
++            report["draft"] = await call_scoped({**evidence, "assessment": report}, "aftersales_draft", {})
+         await step("aftersales_analysis", "已生成处置建议及需要人工核查的事项")
+         return {"report": report}
+ 
+--- a/services/agent-service/ops_agent/worker.py
++++ b/services/agent-service/ops_agent/worker.py
+@@ -102,22 +102,30 @@
+             async with AsyncPostgresSaver.from_conn_string(
+                 self.settings.checkpoint_database_url.get_secret_value()
+             ) as saver:
++                aftersales = run["asset_id"] == "tronxy-aftersales-demo"
+                 graph = (
+                     build_aftersales_workflow(self.settings, self.api, run, saver)
+-                    if run["asset_id"] == "tronxy-aftersales-demo"
++                    if aftersales
+                     else build_workflow(self.settings, self.api, run, saver)
+                 )
+-                config = {"configurable": {"thread_id": run_id}, "recursion_limit": 40}
+-                snapshot = await graph.aget_state(config)
+                 remaining = (
+                     datetime.fromisoformat(run["deadline_at"]) - datetime.now(timezone.utc)
+                 ).total_seconds()
+ 
+                 async def execute():
+                     async with asyncio.timeout(max(0, remaining)):
+-                        if snapshot.next:
++                        config = {"configurable": {"thread_id": run_id}, "recursion_limit": 40}
++                        snapshot = await graph.aget_state(config)
++                        if aftersales and not snapshot.next:
++                            metadata = await self.api.call("GET", run_id, "aftersales", run["lease_token"])
++                            thread = f'aftersales:{run["org_id"]}:{metadata["case_id"]}'
++                            await lock.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (thread,))
++                            config["configurable"]["thread_id"] = thread
++                            snapshot = await graph.aget_state(config)
++                        resuming = snapshot.next and (not aftersales or snapshot.values.get("run_id") == run_id)
++                        if resuming:
+                             log.info("run_resumed run_id=%s next=%s", run_id, snapshot.next)
+-                        await graph.ainvoke(None if snapshot.next else {"run_id": run_id}, config)
++                        await graph.ainvoke(None if resuming else {"run_id": run_id}, config)
+ 
+                 task = asyncio.create_task(execute())
+                 heartbeat = asyncio.create_task(self._heartbeat(run, task))
+--- a/services/agent-service/ops_agent/mcp_server.py
++++ b/services/agent-service/ops_agent/mcp_server.py
+@@ -10,15 +10,38 @@
+ 
+ def build_server(evidence):
+     server = MCPServer("Scoped operations evidence")
+-    if {"order", "stock", "policy", "intake", "knowledge"} <= evidence.keys():
++    if {"order", "stock", "policy", "intake"} <= evidence.keys():
+         for key in ("order", "stock", "policy", "knowledge"):
+             def scoped_lookup(source):
+                 def lookup() -> dict[str, Any]:
+-                    return evidence[source]
++                    return evidence.get(source, {"status": "NOT_REQUESTED"})
+ 
+                 return lookup
+ 
+             server.add_tool(scoped_lookup(key), name="aftersales_" + key, structured_output=True)
++
++        if "assessment" in evidence:
++            def draft() -> dict[str, Any]:
++                """Prepare the current investigation's structured work-order draft."""
++                report = evidence["assessment"]
++                result = {
++                    "summary": report["summary"],
++                    "facts": [{"finding": item["label"], "evidence_ids": [item["id"]]}
++                              for key, item in evidence.items() if key != "assessment"
++                              and item["content"].get("lookup_status", "FOUND") == "FOUND"],
++                    "hypotheses": report["hypotheses"],
++                    "questions": [*report["missing"], *report.get("questions", [])],
++                    "replacement": None,
++                }
++                if report["disposition"] == "REPLACEMENT_REVIEW":
++                    result["replacement"] = {
++                        "order_no": evidence["order"]["content"]["order_no"],
++                        "part_no": evidence["stock"]["content"]["part_no"], "quantity": 1,
++                        "evidence_ids": [evidence[key]["id"] for key in ("order", "stock", "policy")],
++                    }
++                return result
++
++            server.add_tool(draft, name="aftersales_draft", structured_output=True)
+         return server
+     view = EvidenceView(evidence)
+     for name in TOOL_KINDS:
+--- a/services/agent-service/ops_agent/mcp_transport.py
++++ b/services/agent-service/ops_agent/mcp_transport.py
+@@ -1,3 +1,4 @@
++import asyncio
+ import json
+ import sys
+ import tempfile
+@@ -7,6 +8,16 @@
+ 
+ 
+ async def call_scoped(evidence, name, args):
++    if sys.platform == "win32" and isinstance(asyncio.get_running_loop(), asyncio.SelectorEventLoop):
++        # psycopg uses a selector loop on Windows; stdio subprocesses need a proactor.
++        def run_stdio():
++            with asyncio.Runner(loop_factory=asyncio.ProactorEventLoop) as runner:
++                return runner.run(call_stdio(evidence, name, args))
++        return await asyncio.to_thread(run_stdio)
++    return await call_stdio(evidence, name, args)
++
++
++async def call_stdio(evidence, name, args):
+     # 临时文件只包含本任务已授权证据；进程不继承平台与模型密钥。
+     with tempfile.TemporaryDirectory(prefix="ops-mcp-") as directory:
+         path = Path(directory) / "evidence.json"
+--- a/apps/web/src/AftersalesPage.vue
++++ b/apps/web/src/AftersalesPage.vue
+@@ -9,6 +9,8 @@
+ type Round = {
+   id: string; status: string; created_at: string; result?: any; intake: Intake;
+   decision?: string; note?: string; actor?: string; error_code?: string; ticket_id?: string;
++  routing?: { route: "STANDARD" | "COMPLEX"; ruleId: string; ruleVersion: string; reason: string;
++    missingFields: string[]; failedChecks: string[] };
+ };
+ type Evidence = { id: string; source_type: string; snippet: string; locator: string };
+ type CaseDetail = { id: string; latest_run: string; rounds: Round[]; dispatch: any[] };
+@@ -41,6 +43,10 @@
+ const evidenceLabels: Record<string, string> = {
+   aftersales_order: "订单与设备", aftersales_stock: "备件库存", aftersales_policy: "保修及补发规则",
+   aftersales_intake: "受理与检查记录", aftersales_knowledge: "设备知识检索",
++};
++const evidenceStates: Record<string, string> = { FOUND: "查到记录", NOT_FOUND: "查无记录", FAILED: "查询失败" };
++const evidenceChanges: Record<string, string> = {
++  REUSED: "沿用上一轮证据", REFRESHED: "重新查证，上一轮仅供回看", NEW: "本轮新增",
+ };
+ const checkLabels: Record<string, string> = {
+   order_found: "订单存在", model_matches: "机型一致", serial_matches: "序列号一致",
+@@ -240,12 +246,31 @@
+           </select>
+         </label>
+         <p class="after-content">{{ round.intake.symptom }}</p>
++        <div v-if="round.routing" class="after-finding">
++          <strong>{{ round.routing.route === "STANDARD" ? "标准工单" : "复杂工单" }}</strong>
++          <p>{{ round.routing.reason }}</p>
++          <p v-if="round.routing.missingFields.length">待补资料 ·
++            {{ round.routing.missingFields.map(key => factLabels[key] ?? key).join("、") }}</p>
++          <p v-if="round.routing.failedChecks.length">待核验 ·
++            {{ round.routing.failedChecks.map(key => checkLabels[key] ?? key).join("、") }}</p>
++          <small>规则 {{ round.routing.ruleId }} · {{ round.routing.ruleVersion }}</small>
++        </div>
+         <p v-if="!terminal(round.status)" class="muted" role="status">{{ progress || "等待调查任务…" }}</p>
+         <el-alert v-if="round.error_code" :title="'调查未完成 · ' + round.error_code" type="error" :closable="false" />
+         <template v-if="round.result">
+           <p class="after-summary">{{ round.result.summary }}</p>
+           <p class="muted">{{ pathLabels[round.result.path] }} · {{ round.result.model_used ? "已调用模型" : "未调用模型" }}</p>
+           <p v-if="round.result.analysis" class="after-content">{{ round.result.analysis }}</p>
++          <ul v-if="round.result.evidence_refresh?.length" aria-label="证据核验">
++            <li v-for="item in round.result.evidence_refresh" :key="item.source_type">
++              {{ evidenceLabels[item.source_type] }} · {{ evidenceStates[item.status] }}
++              · {{ evidenceChanges[item.revision_status] }}
++            </li>
++          </ul>
++          <p v-if="round.result.draft?.replacement">
++            补发草稿 · 订单 {{ round.result.draft.replacement.order_no }}
++            · 料号 {{ round.result.draft.replacement.part_no }} · {{ round.result.draft.replacement.quantity }} 件
++          </p>
+           <div class="after-checks">
+             <el-tag v-for="(passed, key) in round.result.checks" :key="key" :type="passed ? 'success' : 'warning'">
+               {{ checkLabels[String(key)] }} · {{ passed ? "通过" : "待核实" }}
+--- a/apps/web/vite.config.ts
++++ b/apps/web/vite.config.ts
+@@ -2,6 +2,6 @@
+ import vue from "@vitejs/plugin-vue";
+ export default defineConfig({
+   plugins: [vue()],
+-  server: { port: 5173, proxy: { "/api": "http://localhost:8080" } },
++  server: { port: 5173, proxy: { "/api": process.env.OPS_WEB_PROXY_TARGET ?? "http://localhost:8080" } },
+   build: { chunkSizeWarningLimit: 1000 },
+ });
+--- /dev/null
++++ b/scripts/verify-integrated-aftersales.py
+@@ -0,0 +1,254 @@
++import os
++import subprocess as sp
++import sys
++import tempfile
++import time
++from pathlib import Path
++from uuid import uuid4
++
++import httpx
++import psycopg
++from psycopg import sql
++
++repo = Path(__file__).resolve().parents[1]
++pg = Path("D:/heima/code/Agent/tmp/pg/bin")
++env = dict(os.environ)
++for line in (repo / ".env.example").read_text(encoding="utf-8").splitlines():
++    if line and not line.startswith("#"):
++        k, v = line.split("=", 1)
++        env[k] = v
++env.update(SERVER_ADDRESS="127.0.0.1", REDIS_HOST="127.0.0.1", REDIS_PORT="56392",
++           REDIS_URL="redis://127.0.0.1:56392/0", LAB_ENABLED="false", PYTHONUTF8="1",
++           DATABASE_URL="jdbc:postgresql://127.0.0.1:55452/postgres",
++           CHECKPOINT_DATABASE_URL=f"postgresql://agent_worker:{env['AGENT_DB_PASSWORD']}@127.0.0.1:55452/postgres?options=-csearch_path%3Dagent%2Cpublic",
++           OPS_API_URL="http://127.0.0.1:18101", NODE_OPTIONS="--dns-result-order=ipv4first")
++env.update(PORT="18101", AGENT_SERVICE_URL="http://127.0.0.1:18102", OPS_WEB_PROXY_TARGET=env["OPS_API_URL"],
++           PYTHONPATH=str(repo/"services/agent-service"), LEASE_SECONDS="8", TOOL_TRANSPORT="mcp")
++dir = Path(tempfile.mkdtemp(prefix="aegis-integration-"))
++pg_password = uuid4().hex
++crash_marker = dir / "crash-before-finish"
++env["AFTERSALES_TEST_CRASH_MARKER"] = str(crash_marker)
++failure_marker = dir / "knowledge-unavailable"
++env["AFTERSALES_TEST_KNOWLEDGE_FAILURE"] = str(failure_marker)
++print(dir, flush=True)
++procs = []
++
++def launch(name, cmd, cwd=repo):
++    log = (dir / (name + ".log")).open("wb")
++    p = sp.Popen([str(x) for x in cmd], cwd=cwd, env=env, stdout=log, stderr=sp.STDOUT,
++                 creationflags=sp.CREATE_NO_WINDOW)
++    procs.append((name, p, log))
++    return p
++
++def wait_url(url, proc, timeout=50):
++    deadline = time.monotonic() + timeout
++    while time.monotonic() < deadline and proc.poll() is None:
++        try:
++            if httpx.get(url, timeout=2).is_success:
++                return
++        except httpx.HTTPError:
++            pass
++        time.sleep(.5)
++    raise RuntimeError(f"unavailable {url}, exit={proc.poll()}")
++
++def check(response, status=200):
++    assert response.status_code == status, (response.status_code, response.text)
++    return response.json() if response.content else None
++
++def launch_worker():
++    boot = """
++import asyncio, os, uvicorn
++from pathlib import Path
++from ops_agent.api_client import BusinessAPI
++from ops_agent.knowledge import KnowledgeStore
++from starlette.exceptions import HTTPException
++original = BusinessAPI.call
++original_search = KnowledgeStore.search
++async def fault(self, method, run, path, *args, **kwargs):
++    if path == 'finish' and Path(os.environ['AFTERSALES_TEST_CRASH_MARKER']).is_file():
++        os._exit(73)
++    return await original(self, method, run, path, *args, **kwargs)
++BusinessAPI.call = fault
++async def knowledge_fault(self, request):
++    if request.get('system_id') == 'tronxy-aftersales' and Path(os.environ['AFTERSALES_TEST_KNOWLEDGE_FAILURE']).is_file():
++        raise HTTPException(503)
++    return await original_search(self, request)
++KnowledgeStore.search = knowledge_fault
++asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
++asyncio.run(uvicorn.Server(uvicorn.Config('ops_agent.main:app', host='127.0.0.1', port=18102)).serve())
++"""
++    process = launch("worker-" + str(len(procs)), [sys.executable, "-c", boot], repo/"services/agent-service")
++    wait_url("http://127.0.0.1:18102/health", process)
++    return process
++
++try:
++    pwfile = dir/"init-password"
++    pwfile.write_text(pg_password+"\n")
++    init = launch("init", [pg/"initdb.exe", "-D", dir/"pgdata", "-U", "postgres", "-A", "scram-sha-256", "--pwfile", pwfile, "--encoding=UTF8", "--no-locale"])
++    assert init.wait(timeout=45) == 0
++    pwfile.unlink()
++    pgproc = launch("pg", [pg/"postgres.exe", "-D", dir/"pgdata", "-p", "55452", "-h", "127.0.0.1"])
++    redis = launch("redis", ["D:/heimasoftware/redis-windows-7.2.3/redis-server.exe", "--port", "56392",
++                             "--bind", "127.0.0.1", "--dir", dir, "--save", "", "--appendonly", "no"])
++    for attempt in range(30):
++        try:
++            conn = psycopg.connect("host=127.0.0.1 port=55452 user=postgres dbname=postgres connect_timeout=2", password=pg_password, autocommit=True)
++            break
++        except psycopg.OperationalError:
++            if attempt == 29:
++                raise
++            time.sleep(.5)
++    with conn as db:
++        db.execute("CREATE EXTENSION vector")
++        for role, password in (("ops_api", env["DB_PASSWORD"]), ("agent_worker", env["AGENT_DB_PASSWORD"])):
++            db.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(sql.Identifier(role), sql.Literal(password)))
++        for schema, role in (("ops", "ops_api"), ("agent", "agent_worker"), ("knowledge", "agent_worker")):
++            db.execute(sql.SQL("CREATE SCHEMA {} AUTHORIZATION {}").format(sql.Identifier(schema), sql.Identifier(role)))
++    java = launch("java", ["D:/heimasoftware/jdk21/bin/java.exe", "-jar", repo/"services/ops-api/target/ops-api-0.1.0.jar"])
++    wait_url(env["OPS_API_URL"] + "/actuator/health", java)
++    if len(sys.argv) > 1:
++        shared = repo.parents[1] / "backend"
++        embedding = launch("bge-m3", ["D:/Users/24334/anaconda3/envs/edu_rag/python.exe",
++                            shared/"tools/bge_m3_server.py", "--model-dir", sys.argv[1], "--port", "18103"])
++        wait_url("http://127.0.0.1:18103/health", embedding)
++        env.update(EMBEDDING_ENABLED="true", EMBEDDING_BASE_URL="http://127.0.0.1:18103/v1",
++                   EMBEDDING_MODEL="BAAI/bge-m3", EMBEDDING_API_KEY="local-bge", EMBEDDING_DIMENSIONS="1024")
++    worker = launch_worker()
++    print("Services healthy", flush=True)
++
++    def client(user):
++        return httpx.Client(base_url=env["OPS_API_URL"] + "/api", auth=(user, env["DEMO_PASSWORD"]), timeout=15)
++
++    with client("ops-demo") as operator, client("approver-demo") as approver, client("city-demo") as city:
++        import json
++        for doc in json.loads((repo/"knowledge/aftersales.json").read_text(encoding="utf-8")):
++            check(operator.post("/knowledge/documents", json=doc))
++        catalog = check(operator.get("/aftersales/catalog"))
++        assert len(catalog["orders"]) == 3
++        assert not check(city.get("/aftersales/catalog"))["enabled"]
++
++        def submit(intake, path="/aftersales/cases", key=None):
++            return check(operator.post(path, json=intake, headers={"Idempotency-Key": key or str(uuid4())}))
++
++        def finished(case):
++            for _ in range(60):
++                record = check(operator.get("/aftersales/cases/" + case["id"]))
++                round = next(row for row in record["rounds"] if row["id"] == case["run_id"])
++                if round["status"] not in {"QUEUED", "RUNNING"}:
++                    return round
++                time.sleep(.5)
++            raise RuntimeError("investigation did not finish")
++
++        standard = dict(order_no="CX-1001", serial_no="DEMO-CRUX-001", model="CRUX 1",
++                        symptom="Wind fan issue", part_no="CRUX-FAN", strategy="AUTO",
++                        inspection="Technician verified component failure", confirmed_part_failure=True)
++        key = str(uuid4())
++        case = submit(standard, key=key)
++        assert submit(standard, key=key) == case
++        check(operator.post("/aftersales/cases", json={**standard, "symptom":"different"}, headers={"Idempotency-Key":key}), 409)
++        check(city.get("/aftersales/cases/" + case["id"]), 404)
++        round = finished(case)
++        assert round["status"] == "SUCCEEDED", round
++        assert round["result"]["path"] == "RULES" and round["ticket_id"]
++        assert round["result"]["draft"]["replacement"]["quantity"] == 1
++        assert round["routing"]["route"]=="STANDARD" and round["routing"]["ruleVersion"]=="tronxy-demo-1"
++        evidence=check(operator.get("/runs/" + round["id"] + "/evidence"))
++        assert len(evidence)==4
++        policy=next(row for row in evidence if row["source_type"]=="aftersales_policy")
++        raw=check(operator.get(policy["locator"].removeprefix("/api")))
++        assert json.loads(raw["raw_content"])["routing"]==round["routing"]
++        review = "/aftersales/cases/" + case["id"] + "/review"
++        approve = dict(run_id=round["id"], decision="APPROVE", note="Verified")
++        check(operator.post(review, json=approve), 403)
++        a = check(approver.post(review, json=approve))
++        b = check(approver.post(review, json=approve))
++        assert a == b and len(a["dispatch"]) == 1
++        assert next(p for p in check(operator.get("/aftersales/catalog"))["parts"] if p["part_no"] == "CRUX-FAN")["available"] == 19
++        print("Standard flow, organization and role checks, approval/idempotent stock deduction passed", flush=True)
++
++        complex_case = dict(standard, order_no="CX-1002", serial_no="", model="VEHO 600 PRO V2",
++                            symptom="VEHO 600 PRO V2", inspection="", part_no="VEHO-SENSOR", confirmed_part_failure=False)
++        c = submit(complex_case)
++        r = finished(c)
++        assert r["routing"]["route"]=="COMPLEX" and "serial_no" in r["routing"]["missingFields"]
++        assert r["status"] == "PARTIAL" and r["result"]["path"] == "AGENT" and not r["result"]["model_used"], r
++        e = check(operator.get("/runs/" + r["id"] + "/evidence"))
++        knowledge = next(row for row in e if row["source_type"] == "aftersales_knowledge")
++        raw = check(operator.get(knowledge["locator"].removeprefix("/api")))
++        content = json.loads(raw["raw_content"])
++        assert content["matches"] and content["lookup_status"] == "FOUND", raw
++        if len(sys.argv) > 1:
++            assert content["mode"] == "hybrid", content
++        route = "/aftersales/cases/" + c["id"]
++        check(approver.post(route + "/review", json=dict(approve, run_id=r["id"])), 409)
++        new = submit(dict(complex_case, serial_no="DEMO-VEHO-002", strategy="RAG"),
++                     route + "/investigate?previousRun=" + r["id"])
++        assert new["id"] == c["id"] and new["run_id"] != c["run_id"]
++        nr = finished(new)
++        assert "serial_no" not in nr["routing"]["missingFields"]
++        assert nr["result"]["checks"]["serial_matches"] and nr["result"]["path"] == "RAG"
++        refreshed = {item["source_type"]:item for item in nr["result"]["evidence_refresh"]}
++        assert refreshed["aftersales_order"]["revision_status"] == "REUSED", refreshed
++        assert refreshed["aftersales_stock"]["revision_status"] == "REFRESHED", refreshed
++        assert refreshed["aftersales_policy"]["revision_status"] == "REFRESHED", refreshed
++        assert len(check(operator.get(route))["rounds"]) == 2
++        check(approver.post(route + "/review", json=dict(approve, run_id=r["id"])), 409)
++        print("Complex flow, knowledge citation, revised intake and stale approval checks passed", flush=True)
++
++        failure_marker.touch()
++        unavailable = finished(submit({**complex_case, "strategy": "RAG"}))
++        failure_marker.unlink()
++        assert unavailable["status"] == "PARTIAL"
++        states = {item["source_type"]:item["status"] for item in unavailable["result"]["evidence_refresh"]}
++        assert states["aftersales_knowledge"] == "FAILED" and states["aftersales_order"] == "FOUND"
++        absent = finished(submit({**complex_case, "order_no": "CX-NO-SUCH-ORDER", "strategy": "RULES"}))
++        assert next(item for item in absent["result"]["evidence_refresh"]
++                    if item["source_type"] == "aftersales_order")["status"] == "NOT_FOUND"
++        zero = finished(submit({**complex_case, "order_no": "CX-1003", "model": "MOORE 2 PRO",
++                                "part_no": "MOORE-NOZZLE", "strategy": "RULES"}))
++        assert not zero["result"]["checks"]["in_stock"]
++        assert next(item for item in zero["result"]["evidence_refresh"]
++                    if item["source_type"] == "aftersales_stock")["status"] == "FOUND"
++        print("Lookup failure, missing order and zero-stock record kept distinct", flush=True)
++
++        crash_marker.touch()
++        recover = submit({**complex_case, "strategy": "RULES"})
++        assert worker.wait(timeout=45) == 73
++        saved = check(operator.get("/runs/" + recover["run_id"] + "/evidence"))
++        assert len(saved) == 4
++        crash_marker.unlink()
++        worker = launch_worker()
++        assert finished(recover)["status"] == "PARTIAL"
++        after = check(operator.get("/runs/" + recover["run_id"] + "/evidence"))
++        assert {row["id"] for row in saved} == {row["id"] for row in after}
++        print("After-sales worker crashed after evidence write and resumed from PostgreSQL without duplicate evidence", flush=True)
++
++        corpus = dir / "labeled-cases.json"
++        corpus.write_text(json.dumps([
++            {"name": "complex-missing-serial", "intake": complex_case,
++             "expected_disposition": "MANUAL_FOLLOWUP", "required_sources": ["aftersales_order", "aftersales_stock"]},
++            {"name": "standard-confirmed-fan", "intake": standard,
++             "expected_disposition": "REPLACEMENT_REVIEW", "required_sources": ["aftersales_order", "aftersales_stock"]},
++        ]), encoding="utf-8")
++        comparison = dir / "strategy-comparison.json"
++        evaluation = launch("comparison", [sys.executable, repo/"eval/aftersales_compare.py", corpus, comparison])
++        assert evaluation.wait(timeout=100) == 0
++        results = json.loads(comparison.read_text(encoding="utf-8"))
++        assert len(results) == 6 and all(row["complete"] for row in results), results
++        assert all(row["mode"] == "fixture" and row["tokens"] is None for row in results)
++        print("Fixture comparison: two identical cases in three strategies, six completed runs", flush=True)
++
++    vite = launch("vite", ["D:/heimasoftware/node.exe", "./node_modules/vite/bin/vite.js", "--host", "127.0.0.1", "--port", "15185", "--strictPort"], repo/"apps/web")
++    wait_url("http://127.0.0.1:15185", vite)
++    browser = launch("browser", ["D:/heimasoftware/node.exe", repo/"scripts/verify-integrated-browser.cjs"])
++    assert browser.wait(timeout=55) == 0, (dir/"browser.log").read_text(encoding="utf-8")
++    print((dir/"browser.log").read_text(encoding="utf-8"), flush=True)
++finally:
++    for name, p, log in reversed(procs):
++        if name == "pg" and p.poll() is None:
++            sp.run([str(pg/"pg_ctl.exe"), "stop", "-D", str(dir/"pgdata"), "-m", "fast", "-w"],
++                   capture_output=True, timeout=15, creationflags=sp.CREATE_NO_WINDOW)
++        if p.poll() is None:
++            p.terminate()
++        log.close()
++
+--- /dev/null
++++ b/scripts/verify-integrated-browser.cjs
+@@ -0,0 +1,25 @@
++const { chromium } = require('../apps/web/node_modules/@playwright/test');
++(async () => {
++  const browser = await chromium.launch({executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true});
++  try {
++    const page = await browser.newPage({viewport: {width: 1440,height: 1000}});
++    page.on('pageerror', e => console.log('page error:', e.message));
++    await page.goto('http://127.0.0.1:15185');
++    await page.getByRole('textbox',{name:'账号',exact:true}).fill('ops-demo');
++    await page.getByRole('textbox',{name:'密码',exact:true}).fill(process.env.DEMO_PASSWORD);
++    await page.getByRole('button',{name:'登录',exact:true}).click();
++    await page.getByRole('button',{name:'设备售后',exact:true}).click();
++    await page.getByRole('button',{name:'VEHO 600 PRO V2',exact:true}).click();
++    await page.getByRole('button',{name:'提交调查',exact:true}).click();
++    await page.getByText('需要补充资料或跨部门复核，当前无法提交补发。',{exact:true}).waitFor({timeout:25000});
++    await page.getByText('规则 TRONXY_REVIEW · tronxy-demo-1',{exact:true}).waitFor();
++    await page.getByRole('button',{name:'设备知识检索',exact:true}).click();
++    await page.getByText('命中的知识段落',{exact:true}).waitFor();
++    await page.getByRole('button',{name:'工单中心',exact:true}).click();
++    await page.getByRole('button',{name:'查看诊断与证据',exact:true}).first().click();
++    await page.getByRole('heading',{name:'调查与处置',exact:true}).waitFor();
++    await page.getByText('需要补充资料或跨部门复核，当前无法提交补发。',{exact:true}).waitFor();
++    console.log('Browser intake, SSE result, cited knowledge and ticket navigation passed');
++  } finally { await browser.close(); }
++})().catch(e => { console.error(e); process.exitCode = 1; });
++
+--- /dev/null
++++ b/eval/aftersales_compare.py
+@@ -0,0 +1,62 @@
++"""Run the same labeled after-sales cases under all three strategies."""
++
++import argparse
++import json
++import os
++from pathlib import Path
++import time
++from uuid import uuid4
++
++import httpx
++
++
++def run_case(client, case, strategy):
++    started = time.monotonic()
++    submitted = client.post("/api/aftersales/cases", json={**case["intake"], "strategy": strategy},
++                            headers={"Idempotency-Key": str(uuid4())})
++    submitted.raise_for_status()
++    ids = submitted.json()
++    deadline = started + 180
++    while time.monotonic() < deadline:
++        response = client.get("/api/aftersales/cases/" + ids["id"])
++        response.raise_for_status()
++        round_ = next(item for item in response.json()["rounds"] if item["id"] == ids["run_id"])
++        if round_["status"] not in ("QUEUED", "RUNNING"):
++            break
++        time.sleep(0.3)
++    else:
++        raise TimeoutError("After-sales benchmark timed out")
++    report = round_.get("result") or {}
++    sources = {row["source_type"] for row in report.get("evidence_refresh", []) if row["status"] == "FOUND"}
++    usage = report.get("usage") or {}
++    input_price = os.getenv("CHAT_INPUT_USD_PER_MILLION")
++    output_price = os.getenv("CHAT_OUTPUT_USD_PER_MILLION")
++    cost = None
++    if usage and input_price is not None and output_price is not None:
++        cost = (usage["input_tokens"] * float(input_price) + usage["output_tokens"] * float(output_price)) / 1_000_000
++    return {"case": case["name"], "strategy": strategy, "mode": report.get("ai_mode"),
++            "model_used": report.get("model_used", False), "status": round_["status"],
++            "complete": report.get("disposition") == case["expected_disposition"]
++                        and set(case["required_sources"]).issubset(sources),
++            "manual_followup": report.get("disposition") == "MANUAL_FOLLOWUP",
++            "elapsed_seconds": round(time.monotonic() - started, 3),
++            "tool_errors_observed": report.get("tool_errors"),
++            "tokens": usage.get("total_tokens"), "estimated_usd": cost}
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("cases", type=Path, help="JSON array of labeled cases")
++    parser.add_argument("output", type=Path, help="Output JSON file")
++    args = parser.parse_args()
++    cases = json.loads(args.cases.read_text(encoding="utf-8"))
++    with httpx.Client(base_url=os.getenv("OPS_API_URL", "http://127.0.0.1:8080"),
++                      auth=(os.getenv("AFTERSALES_EVAL_USER", "ops-demo"), os.environ["DEMO_PASSWORD"]),
++                      timeout=15) as client:
++        rows = [run_case(client, case, strategy) for case in cases for strategy in ("RULES", "RAG", "AUTO")]
++    with args.output.open("x", encoding="utf-8") as result:
++        json.dump(rows, result, ensure_ascii=False, indent=2)
++
++
++if __name__ == "__main__":
++    main()
